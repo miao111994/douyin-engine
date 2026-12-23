@@ -1,0 +1,306 @@
+"""源背景音清除：GTCRN 人声增强 + 二级谱门控 + 句间扩展门。
+
+2026-12-23 用户硬规矩：叠 BGM 前源片背景音（舞台音乐/人群底噪）
+必须清除干净只留人声，否则两层音乐杂乱。798 实测（hidden_files/
+798-audio-clean.md）：GTCRN 单级句间空档 -13.3dB、人声 -0.6dB；
+二级谱门控（alpha=2.0/floor=0.05）把空档再压到 -64dBFS。
+
+本模块只产出清理后人声 WAV（16kHz 单声道，GTCRN 原生口径）；
+pipeline 混音时把人声居中升混成立体声、BGM 保持自身立体声，
+最终统一 48kHz 立体声输出——清理不许把 BGM 压成单声道，
+也不许出现 96kHz 之类异常采样率（v3 教训）。
+
+失败明确报错，不静默回退未清理源音冒充已清理。
+"""
+import hashlib
+import json
+import math
+import subprocess
+import wave
+from pathlib import Path
+
+import numpy as np
+
+MODEL_PATH = Path(__file__).resolve().parent / "models" / "gtcrn_simple.onnx"
+SAMPLE_RATE = 16000
+OUTPUT_SAMPLE_RATE = 48000
+OUTPUT_CHANNELS = 2
+
+
+def _rms_db(samples):
+    if len(samples) == 0:
+        return None
+    rms = float(np.sqrt(np.mean(np.square(samples, dtype=np.float64))))
+    return round(20.0 * math.log10(max(rms, 1e-12)), 2)
+
+
+def normalize_segments(segments, duration_s):
+    """字幕/分句 -> 合法 (start,end) 列表（成片相对秒，纯函数可测）。"""
+    out = []
+    for seg in segments or []:
+        try:
+            if isinstance(seg, (list, tuple)):
+                start_raw, end_raw = seg[0], seg[1]
+            else:
+                start_raw, end_raw = seg["start"], seg["end"]
+            start = max(0.0, float(start_raw))
+            end = min(float(duration_s), float(end_raw))
+        except (KeyError, IndexError, TypeError, ValueError):
+            continue
+        if end > start:
+            out.append((round(start, 3), round(end, 3)))
+    return sorted(out)
+
+
+def _stft(samples, n_fft=1024, hop=256):
+    window = np.hanning(n_fft).astype(np.float32)
+    if len(samples) < n_fft:
+        samples = np.pad(samples, (0, n_fft - len(samples)))
+    frames = 1 + (len(samples) - n_fft) // hop
+    idx = np.arange(n_fft)[None, :] + hop * np.arange(frames)[:, None]
+    return np.fft.rfft(samples[idx] * window, axis=1), window
+
+
+def _istft(spec, window, hop=256, length=None):
+    n_fft = (spec.shape[1] - 1) * 2
+    frames = np.fft.irfft(spec, n=n_fft, axis=1) * window
+    total = n_fft + hop * (spec.shape[0] - 1)
+    out = np.zeros(total, dtype=np.float64)
+    norm = np.zeros(total, dtype=np.float64)
+    win_sq = np.square(window, dtype=np.float64)
+    for i in range(spec.shape[0]):
+        start = i * hop
+        out[start:start + n_fft] += frames[i]
+        norm[start:start + n_fft] += win_sq
+    out /= np.maximum(norm, 1e-10)
+    if length is not None:
+        out = out[:length] if len(out) >= length else np.pad(
+            out, (0, length - len(out)))
+    return out.astype(np.float32)
+
+
+def _smooth(values, width):
+    if width <= 1 or len(values) == 0:
+        return values
+    kernel = np.ones(width, dtype=np.float64) / width
+    pad = width // 2
+    padded = np.pad(values, ((pad, pad), (0, 0)), mode="edge") \
+        if values.ndim == 2 else np.pad(values, pad, mode="edge")
+    if values.ndim == 2:
+        return np.stack([np.convolve(padded[:, j], kernel, mode="valid")
+                         for j in range(values.shape[1])], axis=1)
+    return np.convolve(padded, kernel, mode="valid")[:len(values)]
+
+
+def spectral_gate(samples, sample_rate=SAMPLE_RATE, speech_segments=None,
+                  alpha=2.0, floor=0.05, gate_floor=0.22):
+    """二级谱门控 + 句间扩展门（纯函数可测）。
+
+    噪声谱取句间空档帧（无字幕时取最低能量 20% 帧）的逐频中位；
+    增益 = clip(1 - alpha*N/P, floor, 1)，时频平滑防音乐噪声。
+    句间帧再乘扩展门 gate_floor（50ms 平滑，保留笑声轮廓不全切）；
+    无字幕时以帧能量 VAD 判句间，响亮帧（笑声）只压到 0.55。
+    返回 (cleaned, evidence)。"""
+    x = np.asarray(samples, dtype=np.float32)
+    if len(x) == 0:
+        return x, {"noise_frames": 0, "speech_frames": 0}
+    # 两端反射填充一帧再做 STFT：否则 Hann 窗边缘 WOLA 归一化分母
+    # 趋近 0，谱增益改动会被放大成爆音（合成信号实测峰值 >700）。
+    pad = 1024
+    x_padded = np.pad(x, pad, mode="reflect") if len(x) > pad else \
+        np.pad(x, pad, mode="edge")
+    spec, window = _stft(x_padded)
+    power = np.square(np.abs(spec), dtype=np.float64)
+    # 时域帧 RMS（谱功率均值尺度随 FFT 长度漂移，VAD 阈值不可靠）
+    idx = np.arange(1024)[None, :] + 256 * np.arange(spec.shape[0])[:, None]
+    frame_rms = np.sqrt(np.mean(np.square(
+        x_padded[np.minimum(idx, len(x_padded) - 1)], dtype=np.float64),
+        axis=1))
+    hop_s = 256 / sample_rate
+    centers = (np.arange(spec.shape[0]) * 256 + 512 - pad) / sample_rate
+    segments = normalize_segments(speech_segments, len(x) / sample_rate)
+    if segments:
+        speech = np.zeros(spec.shape[0], dtype=bool)
+        for start, end in segments:
+            speech |= (centers >= start - 0.15) & (centers <= end + 0.15)
+        noise_mask = ~speech
+        # 字幕几乎铺满时空档不足 0.5s，退回最低能量帧估噪声谱
+        if noise_mask.sum() < max(8, int(0.5 / hop_s)):
+            noise_mask = frame_rms <= np.quantile(frame_rms, 0.2)
+    else:
+        noise_mask = frame_rms <= np.quantile(frame_rms, 0.2)
+        # VAD：能量高于噪声中位 2 倍判语音/笑声，膨胀 0.15s 防切字头尾
+        thresh = max(float(np.median(frame_rms[noise_mask])) * 2.0, 1e-6)
+        speech = frame_rms > thresh
+        expand = max(1, int(round(0.15 / hop_s)))
+        speech = np.convolve(speech.astype(float),
+                             np.ones(2 * expand + 1), mode="same") > 0
+    noise_power = np.median(power[noise_mask], axis=0)
+    gain = np.clip(1.0 - alpha * noise_power[None, :] /
+                   np.maximum(power, 1e-12), floor, 1.0)
+    # 时轴平滑（逐频）+ 频轴平滑，防谱门控音乐噪声
+    gain = np.stack([_smooth(gain[:, j], 5)
+                     for j in range(gain.shape[1])], axis=1)
+    gain = np.stack([_smooth(gain[i, :], 3)
+                     for i in range(gain.shape[0])], axis=0)
+    gain = np.clip(gain, floor, 1.0)
+    # 句间扩展门：字幕外压 gate_floor；无字幕时响亮非语音帧（笑声）
+    # 只压到 0.55 保留轮廓。50ms 平滑防咔哒。
+    gate = np.where(speech, 1.0, gate_floor)
+    if not segments:
+        loud = frame_rms > max(float(np.median(frame_rms[noise_mask])) * 4.0,
+                               1e-6)
+        gate = np.where((~speech) & loud, 0.55, gate)
+    gate = _smooth(gate, max(1, int(round(0.05 / hop_s))))
+    cleaned = _istft(spec * gain * gate[:, None], window,
+                     length=len(x_padded))[pad:pad + len(x)]
+    evidence = {
+        "alpha": alpha, "floor": floor, "gate_floor": gate_floor,
+        "noise_frames": int(noise_mask.sum()),
+        "speech_frames": int(speech.sum()),
+        "segments_used": len(segments),
+        "rms_db_before_gate": _rms_db(x),
+        "rms_db_after_gate": _rms_db(cleaned),
+    }
+    return cleaned, evidence
+
+
+def gtcrn_denoise(samples, model_path=None, num_threads=2):
+    """GTCRN 人声增强（sherpa-onnx 本地 CPU，零付费）。"""
+    model = Path(model_path).expanduser() if model_path else MODEL_PATH
+    if not model.exists():
+        raise FileNotFoundError(
+            f"GTCRN 模型缺失: {model}（源背景音清除默认开，"
+            "不静默回退未清理源音；确需关用 --no-audio-clean）")
+    try:
+        import sherpa_onnx
+    except ImportError as exc:
+        raise RuntimeError(
+            "sherpa-onnx 未安装，无法做源背景音清除；"
+            "用 engine/.venv 运行，或显式 --no-audio-clean") from exc
+    config = sherpa_onnx.OfflineSpeechDenoiserConfig(
+        model=sherpa_onnx.OfflineSpeechDenoiserModelConfig(
+            gtcrn=sherpa_onnx.OfflineSpeechDenoiserGtcrnModelConfig(
+                model=str(model)),
+            num_threads=num_threads, debug=False, provider="cpu"))
+    if not config.validate():
+        raise RuntimeError(f"GTCRN 配置校验失败: {model}")
+    denoiser = sherpa_onnx.OfflineSpeechDenoiser(config)
+    out = denoiser.run(np.asarray(samples, dtype=np.float32), SAMPLE_RATE)
+    y = np.asarray(out.samples, dtype=np.float32)
+    if len(y) < len(samples):
+        y = np.pad(y, (0, len(samples) - len(y)))
+    return y[:len(samples)]
+
+
+def extract_source_audio(source, start_s, duration_s):
+    """源选段 -> 16kHz 单声道 float32（GTCRN 原生口径）。"""
+    cmd = ["ffmpeg", "-v", "error", "-ss", str(start_s),
+           "-t", str(duration_s), "-i", str(source), "-vn",
+           "-ac", "1", "-ar", str(SAMPLE_RATE), "-f", "f32le", "-"]
+    proc = subprocess.run(cmd, capture_output=True, timeout=300)
+    if proc.returncode != 0 or not proc.stdout:
+        raise RuntimeError(
+            "源音轨提取失败（源无音轨或不可解码），"
+            f"源背景音清除无法执行: {proc.stderr[-400:]!r}")
+    samples = np.frombuffer(proc.stdout, dtype=np.float32).copy()
+    expected = int(round(duration_s * SAMPLE_RATE))
+    if len(samples) < expected:
+        samples = np.pad(samples, (0, expected - len(samples)))
+    return samples[:expected]
+
+
+def write_wav(path, samples, sample_rate=SAMPLE_RATE):
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    pcm = np.clip(samples, -1.0, 1.0)
+    pcm = (pcm * 32767).astype(np.int16)
+    with wave.open(str(path), "wb") as fh:
+        fh.setnchannels(1)
+        fh.setsampwidth(2)
+        fh.setframerate(sample_rate)
+        fh.writeframes(pcm.tobytes())
+    return str(path)
+
+
+def _cache_key(source, start_s, duration_s, segments, model_path,
+               alpha, floor, gate_floor):
+    src = Path(source).expanduser()
+    stat = src.stat()
+    model = Path(model_path).expanduser() if model_path else MODEL_PATH
+    mstat = model.stat() if model.exists() else None
+    payload = json.dumps({
+        "source": str(src.resolve()), "size": stat.st_size,
+        "mtime": stat.st_mtime, "start_s": start_s,
+        "duration_s": duration_s, "segments": segments,
+        "model": str(model), "model_size": mstat.st_size if mstat else None,
+        "model_mtime": mstat.st_mtime if mstat else None,
+        "alpha": alpha, "floor": floor, "gate_floor": gate_floor,
+        "version": 2,
+    }, ensure_ascii=False, sort_keys=True)
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:24]
+
+
+def clean_source_audio(source, start_s, duration_s, out_wav=None,
+                       speech_segments=None, model_path=None,
+                       alpha=2.0, floor=0.05, gate_floor=0.22,
+                       cache_dir=None):
+    """清理源选段背景音，只留人声。返回 (wav_path, evidence)。
+
+    evidence 进 meta/QC：enabled/method/模型/参数/前后 RMS/缓存命中。
+    cache_dir 给定时按源+选段+字幕+模型+参数缓存，迭代重渲不重算。"""
+    segments = normalize_segments(speech_segments, duration_s)
+    cache_wav = cache_meta = None
+    if cache_dir:
+        key = _cache_key(source, start_s, duration_s, segments, model_path,
+                         alpha, floor, gate_floor)
+        cache_wav = Path(cache_dir) / f"{key}.wav"
+        cache_meta = Path(cache_dir) / f"{key}.json"
+        if cache_wav.exists() and cache_meta.exists():
+            evidence = json.loads(cache_meta.read_text(encoding="utf-8"))
+            evidence["cache_hit"] = True
+            if out_wav and Path(out_wav) != cache_wav:
+                Path(out_wav).parent.mkdir(parents=True, exist_ok=True)
+                Path(out_wav).write_bytes(cache_wav.read_bytes())
+                return str(out_wav), evidence
+            return str(cache_wav), evidence
+    raw = extract_source_audio(source, start_s, duration_s)
+    enhanced = gtcrn_denoise(raw, model_path=model_path)
+    cleaned, gate_evidence = spectral_gate(
+        enhanced, speech_segments=segments, alpha=alpha, floor=floor,
+        gate_floor=gate_floor)
+    # 防削波：只在峰值超限时整体缩放，不做响度归一（混音链 loudnorm 负责）
+    peak = float(np.max(np.abs(cleaned))) if len(cleaned) else 0.0
+    peak_scale = 0.99 / peak if peak > 0.99 else 1.0
+    if peak_scale < 1.0:
+        # 源 float 解码峰值可 >1；整体缩放防削波，混音链 loudnorm
+        # 随后 renormalize 人声响度，相对空档抑制量不受影响。
+        cleaned = cleaned * peak_scale
+    target = Path(out_wav) if out_wav else cache_wav
+    if target is None:
+        raise ValueError("clean_source_audio 需要 out_wav 或 cache_dir")
+    write_wav(target, cleaned)
+    if cache_wav and Path(target) != cache_wav:
+        cache_wav.parent.mkdir(parents=True, exist_ok=True)
+        cache_wav.write_bytes(Path(target).read_bytes())
+    evidence = {
+        "enabled": True,
+        "method": "gtcrn+spectral_gate",
+        "model": str(Path(model_path).expanduser() if model_path
+                     else MODEL_PATH),
+        "sample_rate": SAMPLE_RATE, "channels": 1,
+        "output_sample_rate": OUTPUT_SAMPLE_RATE,
+        "output_channels": OUTPUT_CHANNELS,
+        "rms_db_source": _rms_db(raw),
+        "rms_db_gtcrn": _rms_db(enhanced),
+        "rms_db_clean": _rms_db(cleaned),
+        "peak_before_scale": round(peak, 4),
+        "peak_scale": round(peak_scale, 4),
+        "cache_hit": False,
+        **gate_evidence,
+    }
+    if cache_meta:
+        cache_meta.parent.mkdir(parents=True, exist_ok=True)
+        cache_meta.write_text(json.dumps(evidence, ensure_ascii=False,
+                                         indent=2) + "\n", encoding="utf-8")
+    return str(target), evidence
