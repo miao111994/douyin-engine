@@ -8,6 +8,9 @@
   「老婆都不好意思」中时长 0 的「婆」）时标记 audit 供逐字校对，
   不再单路 ASR 直接定字幕。本地 faster-whisper 兜底。
 config.json transcription.backend 控制默认（consensus/sensevoice/groq/local）。
+线程数（P0-2，共享约 1.5 核）：transcription.sensevoice_num_threads /
+whisper_cpu_threads / whisper_num_workers 可配，缺字段/非法值回保守
+默认 2/2/1；本地 ASR 入口持 CPU 重任务锁，Groq 网络等待不占锁。
 选句：纯函数，在转写句段上找模板时长内的高光窗——
 口播密度高、带感叹/疑问/笑点标记、停顿少的窗口优先；结果透明可测。
 """
@@ -22,24 +25,63 @@ GROQ_MODEL = "whisper-large-v3"
 SENSEVOICE_DIR = MODEL_DIR / "sense-voice-int8"
 
 
-def _config_backend():
+def _load_config():
     try:
-        cfg = json.loads((ENGINE_DIR / "config.json").read_text(encoding="utf-8"))
-        return cfg.get("transcription", {}).get("backend", "local")
+        return json.loads(
+            (ENGINE_DIR / "config.json").read_text(encoding="utf-8"))
     except Exception:
-        return "local"
+        return {}
+
+
+def _config_backend():
+    return _load_config().get("transcription", {}).get("backend", "local")
+
+
+# 保守默认（P0-2）：有效算力约 1.5 核，SenseVoice 不再固定 4 线程，
+# faster-whisper 显式限 cpu_threads 且单 worker。未做 1/2 线程基准，
+# 不宣称提速；基准后只改 config.json 对应键即可。
+THREAD_DEFAULTS = {"sensevoice_num_threads": 2,
+                   "whisper_cpu_threads": 2,
+                   "whisper_num_workers": 1}
+
+
+def _positive_int(value, default):
+    if isinstance(value, bool):
+        return default
+    try:
+        value = int(value)
+    except (TypeError, ValueError):
+        return default
+    return value if value >= 1 else default
+
+
+def _resolve_thread_settings(cfg=None):
+    """config -> 线程设置。旧配置缺字段/非法值回保守默认，不崩，
+    也不把 0（库默认=吃满全部核）放行。纯函数可测。"""
+    section = (cfg or {}).get("transcription") or {}
+    return {key: _positive_int(section.get(key), default)
+            for key, default in THREAD_DEFAULTS.items()}
 
 
 def _extract_audio_mp3(path):
-    """ffmpeg 提 16k 单声道 mp3 临时文件（25s 约 0.2MB，远低于 Groq 25MB 上限）。"""
+    """ffmpeg 提 16k 单声道 mp3 临时文件（25s 约 0.2MB，远低于 Groq 25MB 上限）。
+
+    成功时返回路径、由调用方（transcribe_groq 的 finally）删除；
+    ffmpeg 失败/超时/缺失等异常时路径不返回，本函数须自清，
+    不留孤儿 .mp3（P2-1）。
+    """
     import subprocess
     import tempfile
     with tempfile.NamedTemporaryFile(suffix=".mp3", delete=False) as tf:
         mp3_path = tf.name
-    subprocess.run(
-        ["ffmpeg", "-y", "-v", "error", "-i", str(path),
-         "-vn", "-ac", "1", "-ar", "16000", "-b:a", "64k", mp3_path],
-        check=True, capture_output=True, timeout=300)
+    try:
+        subprocess.run(
+            ["ffmpeg", "-y", "-v", "error", "-i", str(path),
+             "-vn", "-ac", "1", "-ar", "16000", "-b:a", "64k", mp3_path],
+            check=True, capture_output=True, timeout=300)
+    except BaseException:
+        Path(mp3_path).unlink(missing_ok=True)
+        raise
     return mp3_path
 
 
@@ -133,14 +175,29 @@ def parse_sensevoice_result(text, tokens, timestamps):
             "text": text}
 
 
-def transcribe_sensevoice(path, language="zh"):
-    """本地 SenseVoice（sherpa-onnx）逐字转写，无网络无费用。"""
+def transcribe_sensevoice(path, language="zh", num_threads=None,
+                          cpu_lock_path=None):
+    """本地 SenseVoice（sherpa-onnx）逐字转写，无网络无费用。
+    CPU 重任务：持跨进程锁（CLI edit 已持锁时同进程计数重入）。"""
+    from runtime.resource_lock import cpu_heavy_lock
+    with cpu_heavy_lock(cpu_lock_path):
+        return _transcribe_sensevoice_locked(
+            path, language=language, num_threads=num_threads)
+
+
+def _transcribe_sensevoice_locked(path, language="zh", num_threads=None):
     import sherpa_onnx
+    if num_threads is None:
+        num_threads = _resolve_thread_settings(
+            _load_config())["sensevoice_num_threads"]
+    else:
+        num_threads = _positive_int(
+            num_threads, THREAD_DEFAULTS["sensevoice_num_threads"])
     t0 = time.time()
     rec = sherpa_onnx.OfflineRecognizer.from_sense_voice(
         model=str(SENSEVOICE_DIR / "model.int8.onnx"),
         tokens=str(SENSEVOICE_DIR / "tokens.txt"),
-        num_threads=4, use_itn=True, language=language)
+        num_threads=num_threads, use_itn=True, language=language)
     audio = _load_audio_16k(path)
     stream = rec.create_stream()
     stream.accept_waveform(16000, audio.tolist())
@@ -177,14 +234,22 @@ def consensus_audit(primary, cross):
 
 
 def transcribe(path, model_size="small", language="zh", prompt=None,
-               backend=None):
+               backend=None, cpu_lock_path=None,
+               sensevoice_num_threads=None, whisper_cpu_threads=None,
+               whisper_num_workers=None):
     """统一入口：backend=consensus/sensevoice/groq/local，None 读 config。
-    consensus=SenseVoice 主识别 + Groq 交叉核对审计；任一路失败回退不断链。"""
+    consensus=SenseVoice 主识别 + Groq 交叉核对审计；任一路失败回退不断链。
+    锁只在本地 ASR 入口内部取得：consensus 的 Groq 网络等待、groq
+    后端本身都不占 CPU 重任务锁；groq 失败回退本地时才拿锁。"""
     backend = backend or _config_backend()
     if backend == "sensevoice":
-        return transcribe_sensevoice(path, language=language)
+        return transcribe_sensevoice(
+            path, language=language, num_threads=sensevoice_num_threads,
+            cpu_lock_path=cpu_lock_path)
     if backend == "consensus":
-        primary = transcribe_sensevoice(path, language=language)
+        primary = transcribe_sensevoice(
+            path, language=language, num_threads=sensevoice_num_threads,
+            cpu_lock_path=cpu_lock_path)
         try:
             cross = transcribe_groq(path, language=language, prompt=prompt)
         except Exception as exc:
@@ -202,18 +267,46 @@ def transcribe(path, model_size="small", language="zh", prompt=None,
         try:
             return transcribe_groq(path, language=language, prompt=prompt)
         except Exception as exc:  # 额度/网络/限流：回退本地不断链，记录原因
-            result = _transcribe_local(path, model_size, language, prompt)
+            result = _transcribe_local(
+                path, model_size, language, prompt,
+                cpu_threads=whisper_cpu_threads,
+                num_workers=whisper_num_workers,
+                cpu_lock_path=cpu_lock_path)
             result["fallback_from"] = f"groq: {type(exc).__name__}"
             return result
-    return _transcribe_local(path, model_size, language, prompt)
+    return _transcribe_local(
+        path, model_size, language, prompt,
+        cpu_threads=whisper_cpu_threads, num_workers=whisper_num_workers,
+        cpu_lock_path=cpu_lock_path)
 
 
-def _transcribe_local(path, model_size="small", language="zh", prompt=None):
-    """本地 faster-whisper。Return segments+words。Downloads model on first use."""
+def _transcribe_local(path, model_size="small", language="zh", prompt=None,
+                      cpu_threads=None, num_workers=None,
+                      cpu_lock_path=None):
+    """本地 faster-whisper。Return segments+words。Downloads model on first use。
+    CPU 重任务：持跨进程锁（同进程已持锁时计数重入）。"""
+    from runtime.resource_lock import cpu_heavy_lock
+    with cpu_heavy_lock(cpu_lock_path):
+        return _transcribe_local_locked(
+            path, model_size, language, prompt,
+            cpu_threads=cpu_threads, num_workers=num_workers)
+
+
+def _transcribe_local_locked(path, model_size="small", language="zh",
+                             prompt=None, cpu_threads=None,
+                             num_workers=None):
+    settings = _resolve_thread_settings(_load_config())
+    cpu_threads = _positive_int(
+        cpu_threads, settings["whisper_cpu_threads"]) \
+        if cpu_threads is not None else settings["whisper_cpu_threads"]
+    num_workers = _positive_int(
+        num_workers, settings["whisper_num_workers"]) \
+        if num_workers is not None else settings["whisper_num_workers"]
     os.environ.setdefault("HF_HOME", str(MODEL_DIR))
     os.environ.setdefault("HF_HUB_DISABLE_XET", "1")  # xet 通道在本机超时
     from faster_whisper import WhisperModel
     model = WhisperModel(model_size, device="cpu", compute_type="int8",
+                         cpu_threads=cpu_threads, num_workers=num_workers,
                          download_root=str(MODEL_DIR))
     t0 = time.time()
     segments, info = model.transcribe(

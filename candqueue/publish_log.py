@@ -15,8 +15,11 @@
   检查点只允许一条成功记录，异常记录（anomaly 非空）可重试追加。
 """
 import argparse
+import fcntl
 import json
+import os
 import sys
+from contextlib import ExitStack, contextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -41,7 +44,45 @@ def _parse_ts(value):
     return dt
 
 
+# 跨进程锁：每个数据文件独立锁文件 <data>.lock，与数据文件同目录。
+# 全局锁顺序：CPU 重任务锁 > rea 队列锁 > library 锁 >
+# publish registry 锁 > snapshots 锁，禁止反向；本模块双文件操作
+# 一律先 registry 后 snapshots。flock 同进程不同 fd 也不重入，
+# 故公开函数只取锁一次，内部一律走 *_unlocked helper。
+def _lock_path(path):
+    p = Path(path)
+    return p.with_name(p.name + ".lock")
+
+
+@contextmanager
+def _locked(path, shared=False):
+    p = Path(path)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    with _lock_path(p).open("a+", encoding="utf-8") as fh:
+        fcntl.flock(fh, fcntl.LOCK_SH if shared else fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(fh, fcntl.LOCK_UN)
+
+
+@contextmanager
+def _locked_many(paths, shared=False):
+    """按给定顺序取锁（调用方保证 registry 在 snapshots 前）；
+    同一锁文件只取一次，避免同进程重复取得非重入 flock 自死锁。"""
+    seen = set()
+    with ExitStack() as stack:
+        for path in paths:
+            key = os.path.realpath(_lock_path(path))
+            if key in seen:
+                continue
+            seen.add(key)
+            stack.enter_context(_locked(path, shared=shared))
+        yield
+
+
 def _read_jsonl(path):
+    """无锁读；调用方须已持该文件锁（或接受撕裂读）。"""
     p = Path(path)
     if not p.exists():
         return []
@@ -53,11 +94,19 @@ def _read_jsonl(path):
     return rows
 
 
-def _append_jsonl(path, row):
+def _append_jsonl_unlocked(path, row):
+    """无锁追加；调用方须已持该文件锁，检查到写入全程不释放。"""
     p = Path(path)
     p.parent.mkdir(parents=True, exist_ok=True)
     with p.open("a", encoding="utf-8") as f:
         f.write(json.dumps(row, ensure_ascii=False) + "\n")
+        f.flush()
+        os.fsync(f.fileno())
+
+
+def _append_jsonl(path, row):
+    with _locked(path):
+        _append_jsonl_unlocked(path, row)
 
 
 def checkpoint_schedule(published_at):
@@ -69,7 +118,13 @@ def checkpoint_schedule(published_at):
 
 
 def register_publish(registry_path, record):
-    """登记一条已发布作品。缺必填/重复 work_id 抛 ValueError。"""
+    """登记一条已发布作品。缺必填/重复 work_id 抛 ValueError。
+    重复检查到追加写入全程持 registry 锁。"""
+    with _locked(registry_path):
+        return _register_publish_unlocked(registry_path, record)
+
+
+def _register_publish_unlocked(registry_path, record):
     missing = [k for k in REQUIRED_PUBLISH
                if record.get(k) is None or record.get(k) == ""]
     if missing:
@@ -96,14 +151,22 @@ def register_publish(registry_path, record):
     row = dict(record)
     row.setdefault("status", "published")
     row["schedule"] = checkpoint_schedule(record["published_at"])
-    _append_jsonl(registry_path, row)
+    _append_jsonl_unlocked(registry_path, row)
     return row
 
 
 def record_snapshot(registry_path, snapshots_path, snapshot):
     """记一条检查点快照。成功记录同作品同检查点只许一条；
     anomaly 非空的异常记录可追加（重试不覆盖成功快照）。
-    followers_total 已知时自动算 followers_gained。"""
+    followers_total 已知时自动算 followers_gained。
+    先 registry 锁后 snapshots 锁（全局锁顺序），冲突/补记检查
+    到追加写入全程双持。"""
+    with _locked_many([registry_path, snapshots_path]):
+        return _record_snapshot_unlocked(registry_path, snapshots_path,
+                                         snapshot)
+
+
+def _record_snapshot_unlocked(registry_path, snapshots_path, snapshot):
     work_id = snapshot.get("work_id")
     checkpoint = snapshot.get("checkpoint_h")
     if not work_id or checkpoint not in CHECKPOINTS_H:
@@ -169,11 +232,17 @@ def record_snapshot(registry_path, snapshots_path, snapshot):
         merged["supplement"] = True
         merged["supplement_fields"] = supplies
         row = merged
-    _append_jsonl(snapshots_path, row)
+    _append_jsonl_unlocked(snapshots_path, row)
     return row
 
 
 def due_checkpoints(registry_path, snapshots_path, now=None):
+    # 共享锁读一致快照；取锁顺序仍 registry -> snapshots。
+    with _locked_many([registry_path, snapshots_path], shared=True):
+        return _due_checkpoints_unlocked(registry_path, snapshots_path, now)
+
+
+def _due_checkpoints_unlocked(registry_path, snapshots_path, now=None):
     """到期未采的检查点清单（供每轮 cron 决定抓哪条，过护栏）。
     late_s>0 表示已逾期，补采时须保留实际 captured_at。"""
     now_dt = _parse_ts(now) if now else datetime.now(timezone.utc)
@@ -209,7 +278,13 @@ def due_checkpoints(registry_path, snapshots_path, now=None):
 
 def build_calibration_rows(registry_path, snapshots_path):
     """24h 成功快照 -> feedback.py 校准输入行 + 跳过清单。
-    views/followers_gained 缺失不填 0、不进校准。"""
+    views/followers_gained 缺失不填 0、不进校准。
+    共享锁读一致快照；取锁顺序仍 registry -> snapshots。"""
+    with _locked_many([registry_path, snapshots_path], shared=True):
+        return _build_calibration_rows_unlocked(registry_path, snapshots_path)
+
+
+def _build_calibration_rows_unlocked(registry_path, snapshots_path):
     registry = {r["work_id"]: r for r in _read_jsonl(registry_path)}
     rows, skipped = [], []
     published_ats = sorted(_parse_ts(r["published_at"])

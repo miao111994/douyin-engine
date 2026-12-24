@@ -46,6 +46,14 @@ mp4 全片 12 帧复验（半独立于标定帧）：阳性 13/13 suspect
 选段模式（start/duration）只在选段窗内均布取帧，判定的是
 「这段能不能剪」而不是全片。贴纸每 6–10 秒闪一枚的源
 （如 753803）稀疏采样可能只逮到部分帧，hit_rate 低不等于无贴纸。
+
+取帧路径（2026-12-24 目标机基准，data/benchmarks/
+2026-12-24-p2-task6.md）：窗 ≤30s 用单 ffmpeg 进程连续解码
++ select 取每采样点后第一帧（24.7s 高码率选段中位 4.10s，
+稀疏 12 次 seek 为 8.04s；长源 30s 窗 3.10s vs 3.89s），
+逐帧 hash 与稀疏路径一致、tier/score 不变；60s 窗 select
+已反慢（5.15s vs 3.88s），长窗/全片保留稀疏 seek。
+select 帧数不足（如窗近片尾）回退稀疏路径，不降采样口径。
 """
 import subprocess
 from pathlib import Path
@@ -62,6 +70,7 @@ HIT_GLYPH = 0.006         # 逐帧命中线（与 REF_ZONE_GLYPH 同值）
 ZONES = {"top": (0.02, 0.25), "mid": (0.25, 0.62), "low": (0.62, 0.97)}
 EDGE_THRESH = 70.0        # 灰度梯度（|gx|+|gy|）强边缘线
 MIN_FRAMES = 4            # 少于此帧数不判定，强制目检
+SELECT_MAX_WINDOW_S = 30.0  # 单进程 select 取帧的窗上限（基准见 docstring）
 
 
 def glyph_mask(frame):
@@ -160,6 +169,39 @@ def evaluate_prescreen(frames):
     }
 
 
+def _sample_frames_select(p, start_s, duration_s, n_frames, long_side, size):
+    """单进程批量取帧：窗内连续解码，select 取每采样点后第一帧。
+
+    采样点/缩放与稀疏 seek 路径完全一致（基准逐帧 hash 等价）。
+    失败/帧数不足返回已取帧（可能为空），由调用方回退稀疏路径。
+    """
+    times = [duration_s * (i + 0.5) / n_frames for i in range(n_frames)]
+    pst = "if(isnan(prev_selected_t),-1,prev_selected_t)"
+    cond = "+".join(f"(gte(t,{t:.3f})*lt({pst},{t:.3f}))" for t in times)
+    vf = (f"select='{cond}',"
+          f"scale='if(gt(iw,ih),{long_side},-2)':"
+          f"'if(gt(iw,ih),-2,{long_side})'")
+    try:
+        out = subprocess.run(
+            ["ffmpeg", "-v", "error", "-ss", f"{start_s:.3f}",
+             "-t", f"{duration_s:.3f}", "-i", str(p), "-vf", vf,
+             "-fps_mode", "vfr", "-frames:v", str(n_frames),
+             "-f", "rawvideo", "-pix_fmt", "rgb24", "-"],
+            capture_output=True, timeout=120)
+    except Exception:
+        return []
+    if out.returncode != 0:
+        return []
+    h, w = size
+    buf = np.frombuffer(out.stdout, dtype=np.uint8)
+    frames = []
+    for i in range(n_frames):
+        chunk = buf[i * h * w * 3:(i + 1) * h * w * 3]
+        if len(chunk) >= h * w * 3:
+            frames.append(chunk.reshape(h, w, 3).astype(np.float64))
+    return frames
+
+
 def sample_frames_sparse(path, start_s=0.0, duration_s=None,
                          n_frames=12, long_side=640):
     """稀疏 seek 采样：窗内均布 n_frames 个时间点各取 1 帧。
@@ -179,6 +221,12 @@ def sample_frames_sparse(path, start_s=0.0, duration_s=None,
         size = (max(2, round(long_side * h0 / w0 / 2) * 2), long_side)
     else:        # 竖屏：(h, w) = (long_side, 按比例宽)
         size = (long_side, max(2, round(long_side * w0 / h0 / 2) * 2))
+    if duration_s <= SELECT_MAX_WINDOW_S:
+        frames = _sample_frames_select(
+            p, start_s, duration_s, n_frames, long_side, size)
+        if len(frames) == n_frames:
+            return frames, float(duration_s)
+        # 帧数不足回退稀疏 seek，保持采样点/帧数口径不变
     frames = []
     for i in range(n_frames):
         t = start_s + duration_s * (i + 0.5) / n_frames

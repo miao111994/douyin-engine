@@ -104,6 +104,9 @@ class TestCacheValidation(unittest.TestCase):
             def acquire(self, *a, **k):
                 raise GuardDenied("backoff")
 
+            def request_scope(self, *a, **k):
+                raise GuardDenied("backoff")
+
         dest = Path(tmp) / "douyin_7718551997725822601.mp4"
         dest.write_bytes(b"\0" * size)
         if with_detail:

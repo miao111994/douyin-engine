@@ -3,7 +3,11 @@
 One entry = one benchmark work by one benchmark creator. Unknown facts are
 stored as null / "unknown", never invented. See GOAL.md decisions 25-29.
 """
+import fcntl
 import json
+import os
+import tempfile
+from contextlib import contextmanager
 from pathlib import Path
 
 ROUTE_TAGS = {"娱乐", "浪漫", "幽默", "反差"}
@@ -73,10 +77,32 @@ def normalize(entry):
 
 
 class TeardownLibrary:
+    """JSONL store with per-file cross-process locking.
+
+    Lock order (global): CPU heavy-task lock > rea queue lock >
+    library lock > publish registry lock > snapshots lock; never reverse.
+    The lock file is ``<data file>.lock`` in the same directory.
+    flock is non-reentrant across separate open file descriptions even
+    within one process, so public methods acquire it exactly once and
+    delegate to ``*_unlocked`` helpers; in particular upsert's insert
+    branch must call ``_add_unlocked``, never ``add``.
+    """
+
     def __init__(self, path):
         self.path = Path(path)
+        self.lock_path = self.path.with_name(self.path.name + ".lock")
 
-    def load(self):
+    @contextmanager
+    def _locked(self, shared=False):
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        with self.lock_path.open("a+", encoding="utf-8") as fh:
+            fcntl.flock(fh, fcntl.LOCK_SH if shared else fcntl.LOCK_EX)
+            try:
+                yield
+            finally:
+                fcntl.flock(fh, fcntl.LOCK_UN)
+
+    def _load_unlocked(self):
         if not self.path.exists():
             return []
         entries = []
@@ -86,18 +112,32 @@ class TeardownLibrary:
                 entries.append(json.loads(line))
         return entries
 
-    def add(self, entry):
-        entry = normalize(entry)
-        errors = validate_entry(entry)
-        if errors:
-            raise ValueError("; ".join(errors))
-        existing = {(e["creator"], e["source_url"]) for e in self.load()}
+    def load(self):
+        if not self.path.parent.exists():
+            return []
+        with self._locked(shared=True):
+            return self._load_unlocked()
+
+    def _add_unlocked(self, entry):
+        """Append an already normalized+validated entry; caller holds lock."""
+        existing = {(e["creator"], e["source_url"])
+                    for e in self._load_unlocked()}
         if (entry["creator"], entry["source_url"]) in existing:
             raise ValueError(f"duplicate entry: {entry['creator']} {entry['source_url']}")
         self.path.parent.mkdir(parents=True, exist_ok=True)
         with self.path.open("a", encoding="utf-8") as fh:
             fh.write(json.dumps(entry, ensure_ascii=False) + "\n")
+            fh.flush()
+            os.fsync(fh.fileno())
         return entry
+
+    def add(self, entry):
+        entry = normalize(entry)
+        errors = validate_entry(entry)
+        if errors:
+            raise ValueError("; ".join(errors))
+        with self._locked():
+            return self._add_unlocked(entry)
 
     def upsert(self, entry):
         """Insert or merge into existing entry (same aweme_id, else
@@ -107,7 +147,13 @@ class TeardownLibrary:
         errors = validate_entry(entry)
         if errors:
             raise ValueError("; ".join(errors))
-        entries = self.load()
+        with self._locked():
+            return self._upsert_unlocked(entry)
+
+    def _upsert_unlocked(self, entry):
+        """Merge-or-insert; caller holds the library lock for the whole
+        read-check-merge-rewrite/append sequence."""
+        entries = self._load_unlocked()
         for i, old in enumerate(entries):
             same = (entry.get("aweme_id") and
                     old.get("aweme_id") == entry["aweme_id"]) or (
@@ -127,18 +173,36 @@ class TeardownLibrary:
                 if errors:
                     raise ValueError("; ".join(errors))
                 entries[i] = merged
-                self._rewrite(entries)
+                self._rewrite_unlocked(entries)
                 return merged, False
-        self.add(entry)
+        # Insert branch: _add_unlocked, not add() — flock is non-reentrant
+        # and this process already holds the library lock.
+        self._add_unlocked(entry)
         return entry, True
 
-    def _rewrite(self, entries):
+    def _rewrite_unlocked(self, entries):
+        """Whole-file rewrite via unique same-dir temp file + os.replace;
+        caller holds the library lock."""
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = self.path.with_suffix(self.path.suffix + ".tmp")
-        tmp.write_text("".join(
-            json.dumps(e, ensure_ascii=False) + "\n" for e in entries),
-            encoding="utf-8")
-        tmp.replace(self.path)
+        fd, tmp_name = tempfile.mkstemp(
+            dir=self.path.parent, prefix=self.path.name + ".", suffix=".tmp")
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                for e in entries:
+                    fh.write(json.dumps(e, ensure_ascii=False) + "\n")
+                fh.flush()
+                os.fsync(fh.fileno())
+            os.replace(tmp_name, self.path)
+        except BaseException:
+            try:
+                os.unlink(tmp_name)
+            except FileNotFoundError:
+                pass
+            raise
+
+    def _rewrite(self, entries):
+        with self._locked():
+            self._rewrite_unlocked(entries)
 
     def query(self, tier=None, route_tag=None, creator=None):
         out = self.load()

@@ -11,6 +11,10 @@ pipeline 混音时把人声居中升混成立体声、BGM 保持自身立体声�
 也不许出现 96kHz 之类异常采样率（v3 教训）。
 
 失败明确报错，不静默回退未清理源音冒充已清理。
+
+线程数（P0-2）：config.json audio_clean.num_threads 可配，缺字段/
+非法值回保守默认 2。清理计算持 CPU 重任务跨进程锁（CLI edit 已
+持锁时同进程计数重入不死锁）；缓存命中是纯 I/O，不拿锁。
 """
 import hashlib
 import json
@@ -22,9 +26,30 @@ from pathlib import Path
 import numpy as np
 
 MODEL_PATH = Path(__file__).resolve().parent / "models" / "gtcrn_simple.onnx"
+ENGINE_DIR = Path(__file__).resolve().parent.parent
 SAMPLE_RATE = 16000
 OUTPUT_SAMPLE_RATE = 48000
 OUTPUT_CHANNELS = 2
+GTCRN_DEFAULT_THREADS = 2
+
+
+def _resolve_gtcrn_threads(cfg=None):
+    """config -> GTCRN 线程数。旧配置缺 audio_clean.num_threads
+    或非法值（0/负数/非数字）回保守默认 2，不崩不放开。"""
+    if cfg is None:
+        try:
+            cfg = json.loads(
+                (ENGINE_DIR / "config.json").read_text(encoding="utf-8"))
+        except Exception:
+            cfg = {}
+    value = (cfg.get("audio_clean") or {}).get("num_threads")
+    if isinstance(value, bool):
+        return GTCRN_DEFAULT_THREADS
+    try:
+        value = int(value)
+    except (TypeError, ValueError):
+        return GTCRN_DEFAULT_THREADS
+    return value if value >= 1 else GTCRN_DEFAULT_THREADS
 
 
 def _rms_db(samples):
@@ -165,8 +190,23 @@ def spectral_gate(samples, sample_rate=SAMPLE_RATE, speech_segments=None,
     return cleaned, evidence
 
 
-def gtcrn_denoise(samples, model_path=None, num_threads=2):
-    """GTCRN 人声增强（sherpa-onnx 本地 CPU，零付费）。"""
+def gtcrn_denoise(samples, model_path=None, num_threads=None,
+                  cpu_lock_path=None):
+    """GTCRN 人声增强（sherpa-onnx 本地 CPU，零付费）。
+    CPU 重任务：持跨进程锁（clean_source_audio/CLI edit 已持锁时
+    同进程计数重入）。num_threads=None 读 config，默认 2。"""
+    from runtime.resource_lock import cpu_heavy_lock
+    with cpu_heavy_lock(cpu_lock_path):
+        return _gtcrn_denoise_locked(samples, model_path=model_path,
+                                     num_threads=num_threads)
+
+
+def _gtcrn_denoise_locked(samples, model_path=None, num_threads=None):
+    if num_threads is None:
+        num_threads = _resolve_gtcrn_threads()
+    else:
+        num_threads = _resolve_gtcrn_threads(
+            {"audio_clean": {"num_threads": num_threads}})
     model = Path(model_path).expanduser() if model_path else MODEL_PATH
     if not model.exists():
         raise FileNotFoundError(
@@ -244,11 +284,19 @@ def _cache_key(source, start_s, duration_s, segments, model_path,
 def clean_source_audio(source, start_s, duration_s, out_wav=None,
                        speech_segments=None, model_path=None,
                        alpha=2.0, floor=0.05, gate_floor=0.22,
-                       cache_dir=None):
+                       cache_dir=None, num_threads=None,
+                       cpu_lock_path=None):
     """清理源选段背景音，只留人声。返回 (wav_path, evidence)。
 
     evidence 进 meta/QC：enabled/method/模型/参数/前后 RMS/缓存命中。
-    cache_dir 给定时按源+选段+字幕+模型+参数缓存，迭代重渲不重算。"""
+    cache_dir 给定时按源+选段+字幕+模型+参数缓存，迭代重渲不重算。
+    缓存命中纯 I/O 不拿锁；真计算持 CPU 重任务锁，锁内复查缓存
+    （等锁期间另一进程可能已算好，不重复算）。锁路径：显式注入 >
+    环境/config 统一配置 > cache_dir 同级 locks/（生产 cache 在
+    data/audio_clean_cache 时即 data/locks/，测试临时 cache 时锁
+    也落临时目录）> 默认 data/locks/。"""
+    from runtime.resource_lock import (configured_cpu_lock_path,
+                                       cpu_heavy_lock)
     segments = normalize_segments(speech_segments, duration_s)
     cache_wav = cache_meta = None
     if cache_dir:
@@ -256,7 +304,9 @@ def clean_source_audio(source, start_s, duration_s, out_wav=None,
                          alpha, floor, gate_floor)
         cache_wav = Path(cache_dir) / f"{key}.wav"
         cache_meta = Path(cache_dir) / f"{key}.json"
-        if cache_wav.exists() and cache_meta.exists():
+
+    def _cache_hit():
+        if cache_wav and cache_wav.exists() and cache_meta.exists():
             evidence = json.loads(cache_meta.read_text(encoding="utf-8"))
             evidence["cache_hit"] = True
             if out_wav and Path(out_wav) != cache_wav:
@@ -264,8 +314,36 @@ def clean_source_audio(source, start_s, duration_s, out_wav=None,
                 Path(out_wav).write_bytes(cache_wav.read_bytes())
                 return str(out_wav), evidence
             return str(cache_wav), evidence
+        return None
+
+    hit = _cache_hit()
+    if hit:
+        return hit
+    lock_path = cpu_lock_path or configured_cpu_lock_path()
+    if lock_path is None and cache_dir:
+        lock_path = (Path(cache_dir).expanduser().resolve().parent
+                     / "locks" / "cpu-heavy.lock")
+    with cpu_heavy_lock(lock_path):
+        hit = _cache_hit()
+        if hit:
+            return hit
+        return _clean_source_audio_locked(
+            source, start_s, duration_s, out_wav=out_wav,
+            segments=segments, model_path=model_path, alpha=alpha,
+            floor=floor, gate_floor=gate_floor, cache_wav=cache_wav,
+            cache_meta=cache_meta, num_threads=num_threads,
+            cpu_lock_path=lock_path)
+
+
+def _clean_source_audio_locked(source, start_s, duration_s, out_wav=None,
+                               segments=None, model_path=None,
+                               alpha=2.0, floor=0.05, gate_floor=0.22,
+                               cache_wav=None, cache_meta=None,
+                               num_threads=None, cpu_lock_path=None):
     raw = extract_source_audio(source, start_s, duration_s)
-    enhanced = gtcrn_denoise(raw, model_path=model_path)
+    enhanced = gtcrn_denoise(raw, model_path=model_path,
+                             num_threads=num_threads,
+                             cpu_lock_path=cpu_lock_path)
     cleaned, gate_evidence = spectral_gate(
         enhanced, speech_segments=segments, alpha=alpha, floor=floor,
         gate_floor=gate_floor)
@@ -296,6 +374,10 @@ def clean_source_audio(source, start_s, duration_s, out_wav=None,
         "rms_db_clean": _rms_db(cleaned),
         "peak_before_scale": round(peak, 4),
         "peak_scale": round(peak_scale, 4),
+        "gtcrn_num_threads": (
+            _resolve_gtcrn_threads() if num_threads is None else
+            _resolve_gtcrn_threads(
+                {"audio_clean": {"num_threads": num_threads}})),
         "cache_hit": False,
         **gate_evidence,
     }

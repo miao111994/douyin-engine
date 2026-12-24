@@ -30,6 +30,8 @@
 """
 import argparse
 import json
+import os
+import tempfile
 from pathlib import Path
 
 from benchmark.library import TeardownLibrary
@@ -39,8 +41,67 @@ from sourcing.router import SourcingRouter, default_adapters
 ENGINE_DIR = Path(__file__).resolve().parent
 
 
+def _ensure_tmpdir(engine_dir=None):
+    """TMPDIR 落引擎 data/tmp（P2-1）：目标机 /tmp 仅 512MB，临时
+    音频/子进程临时文件不得默认进系统 /tmp。
+
+    用户已显式设置 TMPDIR 时不覆盖（只确保目录存在）；未设置或
+    为空时指向 <engine>/data/tmp 并创建。子进程（ffmpeg 等）靠
+    环境变量继承，本进程 tempfile 可能已缓存旧目录，须重置
+    tempfile.tempdir 使 gettempdir() 按新环境重新解析。
+    返回 gettempdir() 实际解析结果。目录建不了直接抛 OSError，
+    不静默回退 /tmp 掩盖问题。
+    """
+    explicit = os.environ.get("TMPDIR")
+    if explicit:
+        tmp = Path(explicit).expanduser()
+        if not tmp.is_absolute():
+            tmp = (Path.cwd() / tmp).resolve()
+    else:
+        tmp = Path(engine_dir or ENGINE_DIR) / "data" / "tmp"
+    tmp.mkdir(parents=True, exist_ok=True)
+    if not (tmp.stat().st_mode & 0o222) or not os.access(tmp, os.W_OK | os.X_OK):
+        raise OSError(f"TMPDIR 不可写: {tmp}")
+    os.environ["TMPDIR"] = str(tmp)
+    tempfile.tempdir = None
+    resolved = tempfile.gettempdir()
+    if Path(resolved).resolve() != tmp.resolve():
+        raise OSError(f"TMPDIR 解析不一致: {tmp} -> {resolved}")
+    return resolved
+
+
 def load_config():
     return json.loads((ENGINE_DIR / "config.json").read_text(encoding="utf-8"))
+
+
+def _cpu_lock_path(cfg):
+    """CPU 重任务锁路径：环境变量 ENGINE_CPU_LOCK_PATH >
+    cfg runtime.cpu_lock_path（相对按引擎目录）> 默认
+    data/locks/cpu-heavy.lock。与 resource_lock 解析顺序一致。"""
+    import os
+    from runtime.resource_lock import resolve_cpu_lock_path
+    if os.environ.get("ENGINE_CPU_LOCK_PATH"):
+        return resolve_cpu_lock_path()
+    value = ((cfg or {}).get("runtime") or {}).get("cpu_lock_path")
+    return resolve_cpu_lock_path(value if isinstance(value, str)
+                                 and value.strip() else None)
+
+
+def _command_needs_cpu_lock(args):
+    """CLI 入口统一拿 CPU 重任务锁的命令（P0-2）。
+
+    edit 全程持锁（含 preflight/FFmpeg/GTCRN/HyperFrames，内部
+    GTCRN 同进程计数重入不死锁）；rea-deep process 持锁消费。
+    其余命令不在 CLI 层拿锁：fetch/guard/discover/snapshot 是
+    网络等待，candidates/benchmark/rea enqueue/params 是纯 I/O，
+    transcribe 只在本地 ASR 入口内部拿锁（Groq 网络等待不占），
+    remux-audio 只在真重混时由 remix_audio 内部拿锁（只改标注
+    不拿）。"""
+    if args.cmd == "edit":
+        return True
+    if args.cmd == "rea-deep" and args.action == "process":
+        return True
+    return False
 
 
 def _add_evidence_args(p, *, checked_help):
@@ -486,11 +547,34 @@ def plan_audio_remux(meta, bgm=None, bgm_start=None, bgm_volume=None):
 
 def remix_audio(clip, meta, out, bgm_path, bgm_start_s, bgm_volume,
                 audio_clean_enabled=True, audio_clean_model="",
-                evidence_out=None):
+                audio_clean_alpha=2.0, audio_clean_floor=0.05,
+                audio_clean_gate_floor=0.22, audio_clean_num_threads=None,
+                cpu_lock_path=None, evidence_out=None):
     """只重混音轨：视频流 copy（零重编码）。叠 BGM 前默认清除源
     背景音（GTCRN+谱门控只留人声，2026-12-23 硬规矩），人声居中
     升混立体声、BGM 保持立体声，最终统一 48kHz 立体声输出。
-    无 BGM 时只做原声 loudnorm+淡出（仍锁立体声 48kHz）。"""
+    无 BGM 时只做原声 loudnorm+淡出（仍锁立体声 48kHz）。
+    真重混是 CPU 重任务（ffmpeg+GTCRN）：持跨进程锁，内部
+    clean_source_audio 同锁计数重入。只改标注的路径不进这里。"""
+    from runtime.resource_lock import cpu_heavy_lock
+    with cpu_heavy_lock(cpu_lock_path):
+        return _remix_audio_locked(
+            clip, meta, out, bgm_path, bgm_start_s, bgm_volume,
+            audio_clean_enabled=audio_clean_enabled,
+            audio_clean_model=audio_clean_model,
+            audio_clean_alpha=audio_clean_alpha,
+            audio_clean_floor=audio_clean_floor,
+            audio_clean_gate_floor=audio_clean_gate_floor,
+            audio_clean_num_threads=audio_clean_num_threads,
+            cpu_lock_path=cpu_lock_path, evidence_out=evidence_out)
+
+
+def _remix_audio_locked(clip, meta, out, bgm_path, bgm_start_s, bgm_volume,
+                        audio_clean_enabled=True, audio_clean_model="",
+                        audio_clean_alpha=2.0, audio_clean_floor=0.05,
+                        audio_clean_gate_floor=0.22,
+                        audio_clean_num_threads=None, cpu_lock_path=None,
+                        evidence_out=None):
     import subprocess
     duration = float(meta["duration_s"])
     fade_out_start = max(duration - 0.5, 0)
@@ -506,6 +590,10 @@ def remix_audio(clip, meta, out, bgm_path, bgm_start_s, bgm_volume,
             float(meta.get("start_s", 0.0)), duration,
             speech_segments=meta.get("subtitle_track") or [],
             model_path=audio_clean_model or None,
+            alpha=audio_clean_alpha, floor=audio_clean_floor,
+            gate_floor=audio_clean_gate_floor,
+            num_threads=audio_clean_num_threads,
+            cpu_lock_path=cpu_lock_path,
             cache_dir=str(ENGINE_DIR / "data" / "audio_clean_cache"))
         inputs += ["-i", voice_wav]
         voice_idx = 2
@@ -544,11 +632,22 @@ def remix_audio(clip, meta, out, bgm_path, bgm_start_s, bgm_volume,
     return str(out)
 
 
-def main():
+def main(argv=None):
+    _ensure_tmpdir()  # 重活前先定 TMPDIR（P2-1），--help 亦然
     parser = build_parser()
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
     cfg = load_config()
+    if _command_needs_cpu_lock(args):
+        # CPU 重任务在 CLI 入口统一取得跨进程锁（P0-2）：edit 内
+        # GTCRN、rea process 内消费都同锁计数重入，不重复 flock。
+        # 异常/SystemExit 时上下文管理器释放；进程被终止时内核释放。
+        from runtime.resource_lock import cpu_heavy_lock
+        with cpu_heavy_lock(_cpu_lock_path(cfg)):
+            return _dispatch(args, cfg, parser)
+    return _dispatch(args, cfg, parser)
 
+
+def _dispatch(args, cfg, parser):
     if args.cmd == "fetch":
         router = SourcingRouter(
             default_adapters(cfg, allow_share_emergency=args.allow_share_emergency),
@@ -653,9 +752,14 @@ def main():
     elif args.cmd == "transcribe":
         from editing.transcribe import (save_transcript, select_highlight,
                                         transcribe)
-        result = transcribe(args.source, model_size=args.model,
-                            prompt=args.prompt or None,
-                            backend=args.backend or None)
+        tcfg = cfg.get("transcription") or {}
+        result = transcribe(
+            args.source, model_size=args.model,
+            prompt=args.prompt or None, backend=args.backend or None,
+            cpu_lock_path=_cpu_lock_path(cfg),
+            sensevoice_num_threads=tcfg.get("sensevoice_num_threads"),
+            whisper_cpu_threads=tcfg.get("whisper_cpu_threads"),
+            whisper_num_workers=tcfg.get("whisper_num_workers"))
         result["highlight"] = select_highlight(
             result["segments"], min_s=args.min_s, max_s=args.max_s)
         if args.out:
@@ -801,8 +905,10 @@ def main():
                 breakdown_path=args.breakdown or None),
                 ensure_ascii=False, indent=2))
         elif args.action == "process":
-            print(json.dumps(process_queue(limit=args.limit),
-                             ensure_ascii=False, indent=2))
+            # CLI 入口已持 CPU 锁；同路径传入 process_queue 计数重入
+            print(json.dumps(process_queue(
+                limit=args.limit, cpu_lock_path=_cpu_lock_path(cfg)),
+                ensure_ascii=False, indent=2))
         else:
             lib = TeardownLibrary(ENGINE_DIR / cfg["benchmark"]["teardowns"])
             print(json.dumps(learning_params(
@@ -882,15 +988,20 @@ def main():
             clip_out = args.output or args.clip
             tmp_out = str(Path(clip_out).with_suffix(".remux-tmp.mp4"))
             clean_evidence = {}
-            remix_audio(args.clip, meta, tmp_out,
-                        bgm_path, bgm_start, bgm_volume,
-                        audio_clean_enabled=audio_clean_enabled,
-                        audio_clean_model=args.audio_clean_model,
-        audio_clean_alpha=cfg.get("audio_clean", {}).get("alpha", 2.0),
-        audio_clean_floor=cfg.get("audio_clean", {}).get("floor", 0.05),
-        audio_clean_gate_floor=cfg.get("audio_clean", {}).get(
-            "gate_floor", 0.22),
-                        evidence_out=clean_evidence)
+            remix_audio(
+                args.clip, meta, tmp_out, bgm_path, bgm_start, bgm_volume,
+                audio_clean_enabled=audio_clean_enabled,
+                audio_clean_model=args.audio_clean_model,
+                audio_clean_alpha=cfg.get("audio_clean", {}).get(
+                    "alpha", 2.0),
+                audio_clean_floor=cfg.get("audio_clean", {}).get(
+                    "floor", 0.05),
+                audio_clean_gate_floor=cfg.get("audio_clean", {}).get(
+                    "gate_floor", 0.22),
+                audio_clean_num_threads=cfg.get("audio_clean", {}).get(
+                    "num_threads"),
+                cpu_lock_path=_cpu_lock_path(cfg),
+                evidence_out=clean_evidence)
             Path(tmp_out).replace(clip_out)
             meta.update({"clip": clip_out, "bgm_path": bgm_path,
                          "bgm_start_s": bgm_start,

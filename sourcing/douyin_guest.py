@@ -9,8 +9,9 @@ GitHub jiuhunwl/short_videos 经验实测）：游客免登录/免 Cookie/免签
 推荐流扩池 + 热榜词信号。搜索/作者主页列表/音乐列表访客不通，
 不再重复试（见 hidden_files/discovery-research.md 失败表）。
 
-所有请求过 guard.DouyinGuard 护栏：日预算、串行随机间隔、
-快照 15 分钟下限、异常退避。已下载原片本地缓存不重复取。
+所有请求过 guard.DouyinGuard 护栏并在跨进程请求作用域内完成完整
+生命周期：日预算、串行随机间隔、快照 15 分钟下限、异常退避；
+记账单位口径见 guard 模块 docstring。已下载原片本地缓存不重复取。
 """
 import json
 import os
@@ -185,7 +186,14 @@ class DouyinGuestClient:
 
     def _get(self, path, kind, url, aweme_id=None, snapshot=False,
              timeout_s=60, extra_headers=None):
-        self.guard.acquire(path, kind, aweme_id=aweme_id, snapshot=snapshot)
+        # 请求作用域包住完整 HTTP 生命周期（跨进程串行）；记账单位：
+        # 1 次详情/快照/发现 HTTP GET = +1（见 guard 模块 docstring）
+        with self.guard.request_scope(path, kind, aweme_id=aweme_id,
+                                      snapshot=snapshot):
+            return self._get_in_scope(path, url, timeout_s=timeout_s,
+                                      extra_headers=extra_headers)
+
+    def _get_in_scope(self, path, url, timeout_s=60, extra_headers=None):
         headers = {"User-Agent": MOBILE_UA}
         headers.update(extra_headers or {})
         req = urllib.request.Request(url, headers=headers)
@@ -316,8 +324,13 @@ class DouyinGuestClient:
             raise GuardDenied("分享页未给出 play_addr.uri，无法取原片")
         url = ("https://aweme.snssdk.com/aweme/v1/play/"
                f"?video_id={uri}&ratio=1080p&line=0")
-        self.guard.acquire("play", "download",
-                           aweme_id=detail.get("aweme_id"))
+        # 请求作用域包住完整下载生命周期；记账单位：1 次 play 下载
+        # HTTP = +1，与此前详情分开计（见 guard 模块 docstring）
+        with self.guard.request_scope("play", "download",
+                                      aweme_id=detail.get("aweme_id")):
+            return self._download_in_scope(url, dest, timeout_s)
+
+    def _download_in_scope(self, url, dest, timeout_s):
         req = urllib.request.Request(url, headers={"User-Agent": MOBILE_UA})
         dest.parent.mkdir(parents=True, exist_ok=True)
         try:

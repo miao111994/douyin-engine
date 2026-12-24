@@ -2,6 +2,8 @@
 DTK -> yt-dlp (GitHub public project) -> headless browser -> manual link.
 """
 import json
+import math
+import os
 import shutil
 import subprocess
 import urllib.request
@@ -11,6 +13,80 @@ from .base import Adapter, FetchResult, canonical_id, probe
 from . import fwd_proxy
 
 ENGINE_DIR = Path(__file__).resolve().parent.parent
+
+
+def _part_path(path):
+    """正式路径同目录暂存文件：<stem>.part.mp4（保留 .mp4 供 probe）。"""
+    return path.with_name(path.stem + ".part.mp4")
+
+
+def _download_http(url, part, headers, timeout_s):
+    """流式下载到暂存文件，返回 Content-Length（响应未给则 None）。
+
+    实际字节数与 Content-Length 不符抛 RuntimeError；调用方负责
+    清理暂存文件。无 Content-Length 时完整性靠发布前完整解码校验。
+    """
+    req = urllib.request.Request(url, headers=headers)
+    with urllib.request.urlopen(req, timeout=timeout_s) as r, \
+            part.open("wb") as fh:
+        clen = r.headers.get("Content-Length") if r.headers else None
+        try:
+            expected = int(clen) if clen else None
+        except ValueError:
+            expected = None
+        written = 0
+        while True:
+            chunk = r.read(1 << 20)
+            if not chunk:
+                break
+            fh.write(chunk)
+            written += len(chunk)
+    if expected is not None and written != expected:
+        raise RuntimeError(
+            f"truncated download: got {written} of "
+            f"Content-Length {expected}")
+    return expected
+
+
+def _verify_staged(part, expected_size=None):
+    """暂存文件完整性校验，返回 (resolution, duration_s, error)。
+
+    非空、与 Content-Length 等长（有则核）、可 probe、时长为正有限、
+    完整解码通过，缺一不可：faststart 截断文件可 probe 且时长报满，
+    只有长度/解码能拦。ffmpeg 缺失无法解码校验时 fail-closed，
+    不冒充通过。
+    """
+    if not part.exists() or part.stat().st_size == 0:
+        return None, None, "downloaded file empty"
+    size = part.stat().st_size
+    if expected_size is not None and size != expected_size:
+        return None, None, (f"truncated download: got {size} of "
+                            f"Content-Length {expected_size}")
+    res, dur = probe(part)
+    if res is None:
+        return None, None, "downloaded file not probeable as video"
+    if dur is None or not math.isfinite(dur) or dur <= 0:
+        return None, None, f"downloaded file has unreasonable duration: {dur}"
+    from .douyin_standalone import verify_decode
+    decoded = verify_decode(part)
+    if decoded is not True:
+        return None, None, ("downloaded file fails full decode"
+                            if decoded is False else
+                            "full decode check unavailable (ffmpeg missing)")
+    return res, dur, None
+
+
+def _publish_staged(part, path, expected_size=None):
+    """校验全部通过才 os.replace 到正式路径；失败清理暂存、
+    保留已有正式文件不覆盖。返回 (resolution, duration_s, error)。"""
+    try:
+        res, dur, error = _verify_staged(part, expected_size)
+        if error:
+            return None, None, error
+        os.replace(part, path)
+        return res, dur, None
+    finally:
+        part.unlink(missing_ok=True)
 
 
 def _guard_from_cfg(cfg):
@@ -125,19 +201,19 @@ class HeadlessAdapter(Adapter):
             dest = Path(dest_dir)
             dest.mkdir(parents=True, exist_ok=True)
             path = dest / (canonical_id(url).replace(":", "_") + ".mp4")
+            part = _part_path(path)
             try:
-                req = urllib.request.Request(media[0], headers={
-                    "User-Agent": "Mozilla/5.0", "Referer": url})
-                with urllib.request.urlopen(req, timeout=120) as r, \
-                        path.open("wb") as fh:
-                    shutil.copyfileobj(r, fh)
+                expected = _download_http(
+                    media[0], part,
+                    {"User-Agent": "Mozilla/5.0", "Referer": url},
+                    timeout_s=120)
             except Exception as exc:
+                part.unlink(missing_ok=True)
                 return FetchResult(False, self.name, url,
                                    error=f"media download failed: {exc}"[:300])
-            res, dur = probe(path)
-            if res is None:
-                return FetchResult(False, self.name, url,
-                                   error="downloaded file not probeable as video")
+            res, dur, error = _publish_staged(part, path, expected)
+            if error:
+                return FetchResult(False, self.name, url, error=error)
             return FetchResult(True, self.name, url, file_path=str(path),
                                resolution=res, duration_s=dur)
         return self._timed(go)
@@ -241,31 +317,33 @@ class HuyaMaterialAdapter(Adapter):
             dest = Path(dest_dir)
             dest.mkdir(parents=True, exist_ok=True)
             path = dest / (canonical_id(url).replace(":", "_") + ".mp4")
+            part = _part_path(path)
             direct = media[0]
+            expected = None
             try:
                 if ".m3u8" in direct.split("?")[0]:
                     proc = subprocess.run(
                         ["ffmpeg", "-y", "-v", "error", "-headers",
                          f"User-Agent: {_UA}\r\nReferer: {url}\r\n",
                          "-i", direct, "-c", "copy",
-                         "-movflags", "+faststart", str(path)],
+                         "-movflags", "+faststart", str(part)],
                         capture_output=True, text=True, timeout=timeout_s)
                     if proc.returncode != 0:
+                        part.unlink(missing_ok=True)
                         return FetchResult(False, self.name, url,
                                            error=f"ffmpeg m3u8 copy failed: {proc.stderr[-300:]}")
                 else:
-                    req = urllib.request.Request(direct, headers={
-                        "User-Agent": _UA, "Referer": url})
-                    with urllib.request.urlopen(req, timeout=timeout_s) as r, \
-                            path.open("wb") as fh:
-                        shutil.copyfileobj(r, fh)
+                    expected = _download_http(
+                        direct, part,
+                        {"User-Agent": _UA, "Referer": url},
+                        timeout_s=timeout_s)
             except Exception as exc:
+                part.unlink(missing_ok=True)
                 return FetchResult(False, self.name, url,
                                    error=f"direct media download failed: {exc}"[:300])
-            res, dur = probe(path)
-            if res is None:
-                return FetchResult(False, self.name, url,
-                                   error="downloaded file not probeable as video")
+            res, dur, error = _publish_staged(part, path, expected)
+            if error:
+                return FetchResult(False, self.name, url, error=error)
             return FetchResult(True, self.name, url, file_path=str(path),
                                resolution=res, duration_s=dur)
         return self._timed(go)
@@ -365,16 +443,23 @@ class DouyinStandaloneAdapter(Adapter):
             from .guard import GuardDenied
             guard = self._get_guard()
             try:
-                guard.acquire(self.name, "fetch_detail", aweme_id=aweme_id)
-                code, data, err = self._run_once(aweme_id, dest, guest,
-                                                 detail_out, timeout_s)
-                if code == 3:  # 访客失效:重铸再试一次（第二次请求同样记账）
-                    fresh = self._remint()
-                    if fresh:
-                        guard.acquire(self.name, "fetch_detail_retry",
-                                      aweme_id=aweme_id)
-                        code, data, err = self._run_once(
-                            aweme_id, dest, fresh, detail_out, timeout_s)
+                # 请求作用域包住子进程完整生命周期（跨进程串行）。
+                # 记账单位（见 guard 模块 docstring）：fetch_detail =
+                # 1 次子进程取源操作 +1，子进程内详情 API GET + 媒体
+                # 下载（多直链/Range 续传子 HTTP）不逐个计数；
+                # fetch_detail_retry = 重铸 + 第二次子进程另 +1，
+                # 作用域准入后即使重铸失败也已计数。
+                with guard.request_scope(self.name, "fetch_detail",
+                                         aweme_id=aweme_id):
+                    code, data, err = self._run_once(
+                        aweme_id, dest, guest, detail_out, timeout_s)
+                if code == 3:  # 访客失效:重铸再试一次（重试操作同样记账）
+                    with guard.request_scope(self.name, "fetch_detail_retry",
+                                             aweme_id=aweme_id):
+                        fresh = self._remint()
+                        if fresh:
+                            code, data, err = self._run_once(
+                                aweme_id, dest, fresh, detail_out, timeout_s)
             except GuardDenied as denied:
                 return FetchResult(False, self.name, url,
                                    error=f"guard: {denied.reason}"[:300])
