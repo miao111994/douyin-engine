@@ -39,6 +39,41 @@ CLAP2_MARGIN_MIN = 0.08      # 默认 CLAP2 语义门
 DEFAULT_MARGIN_MIN = CLAP2_MARGIN_MIN
 SEMANTIC_POS_MIN = 0.10      # 正提示均值下限
 
+# 分模板 margin 阈值校准（2026-12-24 E轨实测，CLAP2 场景提示）：
+# 样本=本地 BGM 池 9 首有标签原创 loop（hidden_files/bgm-pool{,2}，
+# 浪漫4/幽默3/反差1/口播1）× 4 模板，margin 取滑窗最大值。
+# 对标库 56 条只有曲名文本、无音频文件，无法打分，不作校准样本。
+# - humor_contrast：正例 0.041/0.046/0.050，负例最高 0.013，
+#   分离干净；统一门 0.08 会把正例全拒。校准为 0.03
+#   （正例 3/3 过、负例 0/6 过）。
+# - romance：正例 0.068-0.086，负例 contrast-dark 0.081/spoken
+#   0.066 与正例重叠，无阈值可分离 -> 不硬校准，保持 0.08
+#   （正例 1/4、负例 1/5 过），待真实曲目样本再校。
+# - sassy_teasing / stage_game：池内无正例样本 -> 不校准，保持
+#   0.08。旁证 stage_game 历史实测最高 margin 0.035（蜜桃），
+#   0.08 对该模板疑似不可达，但无正例不猜阈值。
+TEMPLATE_MARGIN_MIN = {"humor_contrast": 0.03}
+TEMPLATE_CALIBRATION = {
+    "humor_contrast": {"pos_n": 3, "neg_n": 6, "pos_margin": [0.041, 0.050],
+                       "neg_margin_max": 0.013, "threshold": 0.03,
+                       "pos_pass": "3/3", "neg_pass": "0/6"},
+    "romance": {"pos_n": 4, "neg_n": 5, "pos_margin": [0.068, 0.086],
+                "neg_margin_max": 0.081, "threshold": None,
+                "note": "正负重叠不硬校准，保持0.08"},
+    "sassy_teasing": {"pos_n": 0, "neg_n": 9, "threshold": None,
+                      "note": "无正例样本不校准"},
+    "stage_game": {"pos_n": 0, "neg_n": 9, "threshold": None,
+                   "note": "无正例样本不校准；历史最高margin 0.035"},
+}
+
+
+def margin_min_for(profile, clap=None):
+    """实际 margin 门：模板校准值优先，否则模型默认（CLAP2 0.08）。"""
+    template = getattr(profile, "template", None)
+    if template in TEMPLATE_MARGIN_MIN:
+        return TEMPLATE_MARGIN_MIN[template]
+    return getattr(clap, "margin_min", DEFAULT_MARGIN_MIN)
+
 # CLAP 嵌入磁盘缓存：同曲同模型滑窗嵌入只算一次（单曲滑窗约 98s）。
 # 键含文件 size+mtime，文件变了自动失效；损坏缓存当未命中重算。
 CACHE_DIR = os.environ.get(
@@ -94,6 +129,7 @@ class ContentProfile:
     highlight_sec: float = 10.0
     duration_sec: float = 18.5
     bpm_range: tuple = (0.0, 999.0)  # 内容节奏要求，如幽默反差 (110,150)
+    template: str = None  # 画像模板名，分模板阈值校准用
 
 
 # 画像模板：弱画像（提示词空/泛）是语义门全挂主因。模板给齐
@@ -147,7 +183,8 @@ def make_profile(template="humor_contrast", scene_en="", transcript_en="",
             for k, v in PROFILE_TEMPLATES[template].items()
             if k != "no_bgm"}
     base.update(scene_en=scene_en, transcript_en=transcript_en,
-                highlight_sec=highlight_sec, duration_sec=duration_sec)
+                highlight_sec=highlight_sec, duration_sec=duration_sec,
+                template=template)
     base.update({k: v for k, v in overrides.items() if v is not None})
     if isinstance(base.get("bpm_range"), (list, tuple)):
         base["bpm_range"] = tuple(base["bpm_range"])
@@ -545,16 +582,19 @@ def score_track(clap: ClapOnnx, profile: ContentProfile, name: str, path: str) -
     # octave 歧义：半速/倍速任一落入区间即过节奏门（如 omg 69.8*2=139.6）
     bpm_ok = any(profile.bpm_range[0] <= b <= profile.bpm_range[1]
                  for b in (bpm, bpm * 2, bpm / 2))
-    margin_min = getattr(clap, "margin_min", DEFAULT_MARGIN_MIN)
+    margin_min = margin_min_for(profile, clap)
     pos_min = getattr(clap, "pos_min", SEMANTIC_POS_MIN)
     ts.margin_min, ts.pos_min = margin_min, pos_min
     ts.cache_hit = bool(getattr(clap, "last_cache_hit", False))
     ts.gate_pass = (ts.semantic_margin >= margin_min
                     and ts.semantic_pos >= pos_min and bpm_ok)
     if ts.semantic_margin < margin_min or ts.semantic_pos < pos_min:
-        ts.reasons.append(
-            f"语义不过门 margin={ts.semantic_margin}<{margin_min} "
-            f"pos={ts.semantic_pos}<{pos_min}")
+        parts = []
+        if ts.semantic_margin < margin_min:
+            parts.append(f"margin={ts.semantic_margin}<{margin_min}")
+        if ts.semantic_pos < pos_min:
+            parts.append(f"pos={ts.semantic_pos}<{pos_min}")
+        ts.reasons.append("语义不过门 " + " ".join(parts))
     if not bpm_ok:
         ts.reasons.append(f"节奏不过门 bpm={ts.bpm} 要求{profile.bpm_range}")
     if loops:

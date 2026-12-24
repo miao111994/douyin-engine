@@ -1,6 +1,6 @@
 # 抖音视频自动化引擎（douyin-engine）
 
-低粉新号的短视频自动化生产引擎：热度嗅探 → 取源 → 对标学习 → 高光定位（影子）→ 剪辑渲染 → 包装 → QC/观感门 → 确认包 → 人工一键确认、手动发布 → 数据回流。
+低粉新号的短视频自动化生产引擎：热度嗅探 → 取源 → 对标学习 → 高光定位（v4 两段式判读转生产）→ 剪辑渲染 → 包装 → QC/观感门 → 确认包 → 人工一键确认、手动发布 → 数据回流。
 
 - 目标：账号粉丝接近 0，3 个月内达到 1 万粉丝（2026-12-18 起，约至 2027-03-18）。
 - 内容路线：娱乐 / 浪漫 / 幽默 / 反差；主播直播切片与公开短视频二创为主。
@@ -43,7 +43,9 @@ SOURCING_PROOF.md        取源路径实测记录
   → 取源（sourcing：多路径路由 + IP 护栏 + 去重登记）
   → 源门（quality/source_gate：分辨率/码率 bpp/清晰度）+ 烧录预筛
   → 对标学习（benchmark + teardown：rea 深拆异步入学习环，聚合模板参数）
-  → 高光定位（editing/highlight*：生产定秒 B1 规则基线，v4 单判影子并行记录）
+  → 高光定位（editing/highlight*：v4 两段式判读生产定秒，分歧/低置信回退 B1 基线）
+  → 构图跟踪（editing/face_track.py：YuNet 人脸跟踪裁切/双人分屏，检出低回退静态）
+  → 逐片调色（editing/color_grade.py：测裁切窗偏色/曝光/噪声/肤色生成专属参数，复测加强）
   → 剪辑渲染（editing/pipeline：FFmpeg 真 9:16 底片，浪漫/幽默双模板）
   → 包装（HyperFrames 标题/逐句字幕/关键词强调；运行件未入库，见上）
   → 音频（editing/audio_clean 源背景音清除 + editing/bgm_fit BGM 适配门）
@@ -107,7 +109,7 @@ SOURCING_PROOF.md        取源路径实测记录
 - 字幕：Groq Whisper × 本地 SenseVoice 双路共识校准，分歧与幻觉标注，听不清降级跳过、不编造；关键词以 `**标记**` 强调。
 - 标题（`title_templates.py`）：三版多钩子型供选；长度硬限浪漫 8–16 字、幽默 5–13 字；合规词拦截。无色底透明叠字（无色块/贴纸底/渐变底），白字黑描边阴影、关键词黄字；真粗体 700、描边 2px（假粗 900 合成 + 粗描边曾致字形撕裂，已修）。
 - 包装：FFmpeg 出干净真 9:16 底片（裁切/调色/音频，不烧标题字幕防双层），HyperFrames（heygen-com/hyperframes，Apache-2.0，CLI 锁定 0.10.58）做标题/逐句字幕/关键词/高光脉冲，音轨渲染后回 mux；只本地 render，遥测禁用；包装失败明确报错并保留底片，不静默降级。自有包装代码已入库，第三方运行件未入库（见上）。2026-12-24 基准：包装单项约 185.7s、峰值内存约 1.49GB、占端到端约 76%，用户明确选择保留包装（质量优先，接受算力成本）。
-- 高光（`highlight*.py`）：规则多路融合 v2.1 盲测 FAIL（n=44）；v3 漏斗+NMS+完整性门+LLM listwise 重排盲测 FAIL（n=42，判官稳健性败）；v4 子类型路由+span 候选+双判集成盲测 FAIL（n=60，唯一败门为双判未优于单判：双判 22/60、中位误差 2.70s，单判 23/60，规则基线 B1 6/60、中位 9.23s）。现状：生产定秒仍 B1，v4 单判影子运行（`highlight_shadow.py`）并行记录 diff、双判只作分歧弃权信号，失败不阻断生产；转生产须真实影子样本积累后由用户拍板。
+- 高光（`highlight*.py`）：规则多路融合 v2.1 盲测 FAIL（n=44）；v3 漏斗+NMS+完整性门+LLM listwise 重排盲测 FAIL（n=42，判官稳健性败）；v4 子类型路由+span 候选+双判集成盲测 FAIL（n=60，唯一败门为双判未优于单判：双判 22/60、中位误差 2.70s，单判 23/60，规则基线 B1 6/60、中位 9.23s）。现状（2026-12-24 转生产）：两段式——`highlight-prepare` 出判读包（信号+B1 基线+候选池+双判 prompt+指纹），agent 判读后 `edit --highlight-context --highlight-ranking-a/b` 在渲染前定秒（`highlight_production.py` 决策、`highlight_signals.py` 峰值吸附），贴纸/BGM 卡点随定秒；双判分歧/低置信（<0.45）/弃权/无判读/指纹不一致回退 B1 并标 method/reason/low_confidence，manual `--highlight-at` 最高优先，`--no-highlight-v4` 可关。旧 shadow-* 命令仅历史记录审计。
 - 情节钩子（`hook.py`）：v1–v5 盲测 FAIL；v6 字面 PASS 被判平台代理（平台内相关 0.249，平台指示变量 0.782 高于模型），禁用排序；v7 平台内口径+抖音样本盲测 PASS（n=72，平台内 Spearman 0.871、抖音 0.851，最佳基线 0.347）。定位只进影子记录与平台内排序候选，不进生产排序/筛选/QC 警告，不开 v8。真值与判读同为 LLM，PASS 不证明预测真实留存。
 - 源背景音清除（`audio_clean.py`，2026-12-23 定版）：叠 BGM 前把源背景音（舞台音乐/人群底噪）清除干净、只留人声。GTCRN 人声增强（sherpa-onnx）+ 二级谱门控 + 句间扩展门，pipeline 默认开，失败明确报错、不回退未清理源音；实测句间背景降 17–29 dB、人声段约 -0.6 dB。输出立体声 48kHz 全链锁定。
 - BGM（`bgm_fit.py`，2026-12-23 定版）：人声密集型默认无 BGM 纯人声（或无歌词极淡垫底），歌词 BGM 与口播不相容，带感靠人声节奏/笑声/卡点。非人声密时语义优先选曲，CLAP 语义余弦 + librosa 节拍/能量弧适配门（margin 门 0.08），强拍对齐高光 ±0.3s，侧链闪避，loudnorm 约 -14 LUFS；发布时在抖音曲库同曲替换须复核拍位。改 BGM 起点/音量/曲目只重混音轨（`remux-audio`，视频流 copy 不重渲）。
@@ -133,7 +135,8 @@ python3 cli.py rea-deep enqueue|process|params         # rea 深拆入队/消费
 python3 cli.py source-quality <源片> --start 30 --duration 20   # 源门判定
 python3 cli.py burned-prescreen <源片> --start 30 --duration 20  # 烧录预筛
 python3 cli.py transcribe <源>        # 双路转写（字幕校准用）
-python3 cli.py highlight <源>         # 高光定秒（B1 生产口径）
+python3 cli.py highlight <源>         # 高光 B1 基线定秒
+python3 cli.py highlight-prepare <源> # 出 v4 判读包 ctx.json（agent 判读后带 ranking 进 edit 渲染前定秒）
 python3 cli.py bgm-fit --profile p.json --candidate 曲名=路径    # BGM 适配门
 python3 cli.py preflight <源> --start 30 --duration 20 --bgm-profile p.json --bgm-candidate 曲名=路径
                                       # 前置三门串联，reject/不完整退出码 2
@@ -145,8 +148,8 @@ python3 cli.py quality <成片> --template romantic --meta meta.json
                                       # 成片 QC；只补证据时加 --*-checked 等参数，只重跑 QC 不重渲
 python3 cli.py remux-audio <成片> --meta meta.json --bgm-start 3.05
                                       # 只重混音轨，视频流 copy
-python3 cli.py shadow-pending --clip-id <id>            # 取影子待判读 prompt
-python3 cli.py shadow-complete --ranking-a r.json       # 补判影子
+python3 cli.py shadow-pending --clip-id <id>            # 取旧 pending 判读 prompt（历史记录）
+python3 cli.py shadow-complete --ranking-a r.json       # 补判旧 pending（历史审计）
 python3 cli.py package <成片> --template romantic --title 标题 --caption 文案 \
   --tags 浪漫,反差 --meta meta.json --look-checked --look-detail "抽帧结论" \
   --warning-disposition 名=处置        # 生成确认包
@@ -181,16 +184,16 @@ PYTHONPATH=.:candqueue python3 -m unittest discover -s tests   # 全部测试
 - 发布：引擎不自动发布；成片经用户一键确认后由用户手动发布。花钱、删文件、登录账号三条边界不因自动化放宽；登录任何平台账号须用户逐项批准。
 - 定时任务：任何 cron/排程须先经用户同意，不私自下发。
 - 质量：源门 reject 不放宽线凑数；字幕不编造；标题无色底；源背景音清除干净才叠 BGM；人声密默认无 BGM；失败明确报错，不静默降级、不静默丢数据。
-- 影子纪律：高光 v4 与钩子 v7 只影子记录，不进生产排序/筛选/QC 警告；转生产须真实样本 + 用户拍板。盲测 FAIL 的版本不进生产，不在盲测集上调参。
+- 影子纪律：钩子 v7 只影子记录，不进生产排序/筛选/QC 警告；高光 v4 已于 2026-12-24 经用户拍板转生产（双判分歧回退 B1 的弃权纪律保留）。盲测 FAIL 的版本不进生产，不在盲测集上调参。
 - 工具选型：遇技术卡点先到 GitHub 找现成项目，审计实测后再下结论；选型看总星数、增长趋势与最近活跃；同名仓库行为有实质区别时先摆候选确认；AGPL 项目只借思路、不抄代码。
 - 凭据：永不入库、永不写进文档；仓库内出现的一切 key/cookie 位置均为占位说明。
 
 ## 当前状态（2026-12-24）
 
 - 效率：曾 41 分钟出一条 24.7s 片（同一条全量渲染 3 次占 67%、单轮编码 3–4 遍、CPU 并行抢算力）。已修复：证据/QC 与渲染解耦（补证据 8s 只跑 QC）、音频 remux（约 45s）、底片 veryfast（省约 62%）、fps=30 前置、二压预判合并、影子信号与 CLAP 缓存。复测单轮渲染 11 分钟→128s，理想单程约 5 分钟/条。
-- 外部审查修复（2026-12-24）：P0 护栏跨进程串行 + CPU 重任务全局锁，P1 rea 队列原子认领 + 下载暂存校验 + JSONL 原子去重，P2 TMPDIR 落点 + 烧录预筛单进程抽帧，全部完成并经监工核验，完整测试集 434 项全过。基准（24.7s 样片热缓存）：preflight 8.39s、底片 35.30s、HyperFrames 包装 185.65s、QC 11.05s，端到端约 243s（旧烧录路径约 57s）。
+- 外部审查修复（2026-12-24）：P0 护栏跨进程串行 + CPU 重任务全局锁，P1 rea 队列原子认领 + 下载暂存校验 + JSONL 原子去重，P2 TMPDIR 落点 + 烧录预筛单进程抽帧，全部完成并经监工核验，完整测试集当时 434 项全过（五块优化后 635 项，见下）。基准（24.7s 样片热缓存）：preflight 8.39s、底片 35.30s、HyperFrames 包装 185.65s、QC 11.05s，端到端约 243s（旧烧录路径约 57s）。
 - 首包：798 题材首包 v6 已产出送审（纯人声、标题字形修复后），待用户眼耳判定后手动发布；尚未发布。MVP 连续 3 天全闭环验收未启动；持续推进处于暂停，定向工作逐项授权执行。
-- 未决：浪漫口播命题的合格源仍为 0（虎牙原画录制探针 / B站登录 / 用户分享链接待拍板）；高光 v4 影子转生产时机；钩子影子接口接入；影子日志存量测试污染归档；Popost 改造安装待批准；HyperFrames frames-cache 与 `data/tmp` 清理口径待定。
+- 未决：浪漫口播命题的合格源仍为 0（虎牙原画录制探针 / B站登录 / 用户分享链接待拍板）；钩子影子接口接入；影子日志存量测试污染归档；Popost 改造安装待批准；HyperFrames frames-cache 与 `data/tmp` 清理口径待定。
 - 已知短板：无听觉通道，BGM 带感与人声自然度靠代理指标 + 用户耳判；出镜身份认定靠取源报告、帧面不能独立证人；对标参数样本 n 小；CLAP 适配门在画像弱时可能全挂，画像模板不是过门保证；源门阈值单负例标定待复校。
 
 ## 审查重点建议
@@ -202,3 +205,13 @@ PYTHONPATH=.:candqueue python3 -m unittest discover -s tests   # 全部测试
 5. 音频清理 + BGM 策略对留存的影响假设。
 6. 修复后约 5 分钟/条是否支撑日更与 MVP 验收。
 7. 代码质量：失败处理、缓存失效、证据字段可信度（自证布尔值的风险）。
+
+## 2026-12-24 五块优化落地（选段/构图/调色/质检/音频）
+
+完整测试集 635 项全过，监工终验 PASS。单条新增耗时约 20–28s（798 全链开/关对照 19.7s）。
+
+1. **选段**：高光 v4 转生产（见上 editing 段）。落点 ±1.5s 吸附笑声/RMS 峰值 + 句界小幅对齐；输入校验防 NaN/越界静默进生产。
+2. **构图跟踪**（`editing/face_track.py`）：YuNet ONNX（opencv_zoo face_detection_yunet_2023mar，约 233KB，模型文件未入库、需自行下载到 `.models/yunet/`）2–4fps 检测，主主体轨迹平滑+死区限速，横屏默认逐帧 crop 跟随；双人持续共存且双轨有运动量才上下分屏（防海报脸误判）；检出率 <0.5/竖屏/模型缺失回退静态 focus_x 并留痕；`--no-face-track` 可关，手动 `--focus-x` 优先。798 源检出率 93.2%。
+3. **调色**（`editing/color_grade.py`）：逐片测实际裁切窗偏色/曝光/噪声/肤色生成专属参数，正常片与旧固定配方逐字一致；蓝色舞台光肤色感知不强洗；噪声高才轻降噪后锐化；复测超标加强一轮、再超标 QC 硬项拦截；`--no-color-grade` 可关。
+4. **质检**（`quality/golden_check.py`）：金标回归集像素级检查标题字形完整度/色块底/黄边/黑底盒（真实撕裂标题帧被拦、正常帧过），均匀背景/小字号只警告防误拦；字幕与人声起音对齐检查；基线指标退步报警；`--no-golden-check` 可关。金标样本图为二进制文件，快照同步不支持，未入库（`tests/fixtures/golden/SOURCE.md` 记录来源与构造方法，克隆后相关测试会因缺样本跳过/需按 SOURCE 重建）。
+5. **音频**：源背景音清理默认纯清理只留人声，笑声段局部保护（句间笑声不再被压扁），全程干湿混合默认关、显式开启才混；BGM 语义门分模板校准（humor_contrast margin 门 0.08→0.03，stage_game 无正例样本不硬校准）。

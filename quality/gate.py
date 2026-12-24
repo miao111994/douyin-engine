@@ -80,6 +80,151 @@ def _preflight_check(meta):
     return False, f"{detail}｜{line}" if line else detail
 
 
+
+def _color_grade_check(meta):
+    """调色复测 verdict 硬项（第3块）：meta 有证据按证据判，
+    verdict=fail（加强一轮仍超标）FAIL；开关关闭 warn 放行；
+    无证据（旧 meta）warn 未测，不冒充已复测。偏色口径以此项
+    （肤色感知有效偏色）为准，aesthetic color_cast 全局 Δ 只
+    作 warn 参考，同一偏色不双记 FAIL。"""
+    cg = (meta or {}).get("color_grade")
+    if not cg:
+        return {"pass": True, "warn": True,
+                "detail": "无调色复测证据（旧meta/未resolve），未测（警告）"}
+    if cg.get("enabled") is False:
+        return {"pass": True, "warn": True,
+                "detail": "逐片调色已由开关关闭（--no-color-grade，旧固定配方）"}
+    if cg.get("verdict") == "fail":
+        return {"pass": False, "warn": False,
+                "detail": (f"调色加强{cg.get('rounds')}轮仍超标："
+                           f"{cg.get('verify_detail')} "
+                           f"mode={cg.get('mode')} params={cg.get('params')}")}
+    return {"pass": True, "warn": False,
+            "detail": (f"调色复测 pass mode={cg.get('mode')} "
+                       f"rounds={cg.get('rounds')} "
+                       f"{cg.get('verify_detail') or cg.get('reason') or ''}")}
+
+
+def _apply_denoise_clarity(checks, meta):
+    """降噪 clarity 口径（监工 R2）：噪声抬高拉普拉斯方差，
+    hqdn3d 后 clarity 跌破 60 可能是指标耦合误杀而非真糊。
+    调色确开降噪时，clarity/segment 阈值单独标定为 30（60 的
+    一半）：≥30 降 warn 留痕，<30 仍 FAIL（真糊不放行）。"""
+    import re as _re
+    cg = (meta or {}).get("color_grade") or {}
+    if not (cg.get("params") or {}).get("hqdn3d"):
+        return checks
+    for name in ("clarity", "segment_clarity_uniform"):
+        c = checks.get(name)
+        if not c or c["pass"]:
+            continue
+        nums = [float(x) for x in _re.findall(r"[\d.]+", c["detail"])
+                if float(x) != 60.0]
+        worst = min(nums) if nums else 0.0
+        if worst >= 30.0:
+            checks[name] = {
+                "pass": True, "warn": True,
+                "detail": c["detail"] + "（已开hqdn3d降噪，clarity按"
+                          "降噪口径阈值30判，噪声抬高方差的耦合修正）"}
+    return checks
+
+
+def _title_frames(path, dur):
+    """标题金标抽帧：1080 宽两帧（25%/60% 处），金标阈值口径。
+    返回 RGB 数组列表，失败返回 []。"""
+    import numpy as np
+    probe = _run(["ffprobe", "-v", "error", "-select_streams", "v:0",
+                  "-show_entries", "stream=width,height",
+                  "-of", "csv=p=0", str(path)])
+    try:
+        w0, h0 = (int(x) for x in probe.stdout.strip().split(","))
+    except Exception:
+        return []
+    w = 1080
+    h = max(2, round(w * h0 / w0 / 2) * 2)
+    frames = []
+    for frac in (0.25, 0.6):
+        ts = max(0.1, min(dur * frac, max(dur - 0.2, 0.1)))
+        out = subprocess.run(
+            ["ffmpeg", "-v", "error", "-ss", f"{ts:.2f}", "-i", str(path),
+             "-frames:v", "1", "-vf", f"scale={w}:{h}",
+             "-f", "rawvideo", "-pix_fmt", "rgb24", "-"],
+            capture_output=True, timeout=120)
+        buf = np.frombuffer(out.stdout, dtype=np.uint8)
+        if len(buf) >= w * h * 3:
+            frames.append(buf[:w * h * 3].reshape(h, w, 3))
+    return frames
+
+
+def _golden_checks_gate(path, dur, meta):
+    """金标质检接 gate（第4块）分级：标题撕裂/色块/黄边/黑底
+    硬指标 FAIL（golden_check 已标定，dom/小字号/glyph 低只
+    warn）；字幕起音偏差 warn（先 warn 后 FAIL）；开关可关。
+    双帧任一过即过（防背景误拦，R4），两帧都测不到字芯标未测
+    warn 不冒充 pass。"""
+    meta = meta or {}
+    qg = meta.get("quality_golden") or {}
+    if qg.get("enabled") is False:
+        return {"title_glyph_pixels": {
+                    "pass": True, "warn": True,
+                    "detail": "金标质检已由开关关闭（--no-golden-check）"},
+                "subtitle_onset_align": {
+                    "pass": True, "warn": True,
+                    "detail": "金标质检已由开关关闭（--no-golden-check）"}}
+    from quality.golden_check import check_subtitle_onset, check_title_pixels
+    checks = {}
+    if meta.get("title"):
+        results = []
+        for frame in _title_frames(path, dur):
+            try:
+                results.append(check_title_pixels(frame))
+            except Exception:
+                continue
+        measured = [r for r in results
+                    if r["metrics"].get("glyph_components", 0) > 0]
+        if not measured:
+            checks["title_glyph_pixels"] = {
+                "pass": True, "warn": True,
+                "detail": "标题带未测到字芯组件（标题位置/样式非包装口径），未测（警告）"}
+        elif any(r["pass"] for r in measured):
+            best = next(r for r in measured if r["pass"])
+            checks["title_glyph_pixels"] = {
+                "pass": True, "warn": best["warn"],
+                "detail": best["detail"]}
+        else:
+            checks["title_glyph_pixels"] = {
+                "pass": False, "warn": False,
+                "detail": "；".join(r["detail"] for r in measured)}
+    else:
+        checks["title_glyph_pixels"] = {
+            "pass": True, "warn": True, "detail": "无标题，未测标题像素（警告）"}
+    # 字幕起音：优先 meta.subtitle_alignment 证据，缺则用
+    # subtitle_track + voice_onsets 现算；都缺标未测 warn。
+    align = meta.get("subtitle_alignment") or {}
+    if align.get("source") not in (None, "unmeasured"):
+        ok = bool(align.get("ok"))
+        checks["subtitle_onset_align"] = {
+            "pass": True, "warn": not ok,
+            "detail": align.get("detail") or str(align)}
+    else:
+        track = meta.get("subtitle_track") or []
+        onsets = meta.get("voice_onsets") or []
+        if track and onsets:
+            r = check_subtitle_onset(
+                [float(s["start"]) for s in track], onsets)
+            checks["subtitle_onset_align"] = {
+                "pass": True, "warn": not r["pass"],
+                "detail": r["detail"]}
+        elif track or meta.get("subtitles"):
+            checks["subtitle_onset_align"] = {
+                "pass": True, "warn": True,
+                "detail": "无转写分句起音数据，未测字幕起音对齐（警告）"}
+        else:
+            checks["subtitle_onset_align"] = {
+                "pass": True, "warn": True,
+                "detail": "无字幕，未测起音对齐（警告）"}
+    return checks
+
 def check_clip(path, template=None, meta=None):
     p = Path(path)
     meta = meta or {}
@@ -212,15 +357,21 @@ def check_clip(path, template=None, meta=None):
         else:
             add("packaging_hyperframes", False,
                 f"无包装层证据 packaging={meta.get('packaging')}（默认启用，须经包装）")
-        # 高光 v4 影子运行（2026-12-22）：只展示 B1 vs 影子差异与
-        # 双判分歧信号，永不拦截（生产定秒仍 B1，影子攒对照样本）。
+        # 高光 v4 转生产（2026-12-24）：展示生产定秒方法与回退原因，
+        # 永不拦截（回退 B1 是合法生产路径）；b1_fallback 挂 warn
+        # 提示回退原因，旧记录按判读状态 warn。
         from editing.highlight_shadow import format_shadow_line
         shadow = meta.get("highlight_shadow")
+        decision = meta.get("highlight_decision")
         sh_status = (shadow or {}).get("shadow", {}).get("status")
+        if decision:
+            warn = decision.get("method") == "b1_fallback"
+        else:
+            warn = sh_status not in ("ok", "abstain", "disabled",
+                                     "manual_override")
         checks["highlight_shadow"] = {
-            "pass": True,
-            "warn": sh_status not in ("ok", "abstain", "disabled"),
-            "detail": format_shadow_line(shadow)}
+            "pass": True, "warn": warn,
+            "detail": format_shadow_line(shadow, decision)}
     add("audio_present", has_audio, "audio stream" if has_audio else "no audio")
     # 立体声 48kHz 硬口径（2026-12-23 v3 单声道 96kHz 丢 BGM 立体声教训）
     sample_rate = int(audio_stream.get("sample_rate") or 0) \
@@ -279,6 +430,11 @@ def check_clip(path, template=None, meta=None):
             "pass": comp["pass"], "warn": bool(comp["warnings"]),
             "detail": compliance_detail(comp)}
     checks.update(aesthetic_checks(p, meta))
+    if template in TEMPLATES:
+        # 第3块调色 verdict + 降噪 clarity 口径；第4块金标质检
+        checks["color_grade_verdict"] = _color_grade_check(meta)
+        checks = _apply_denoise_clarity(checks, meta)
+        checks.update(_golden_checks_gate(p, dur, meta))
 
     warnings = [k for k, c in checks.items() if c.get("warn")]
     disposition = _disposition(meta)

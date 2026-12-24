@@ -15,7 +15,8 @@ from quality.compliance import check_package_texts, compliance_detail
 
 def _shadow_line(clip_result):
     from editing.highlight_shadow import format_shadow_line
-    return format_shadow_line(clip_result.get("highlight_shadow"))
+    return format_shadow_line(clip_result.get("highlight_shadow"),
+                              clip_result.get("highlight_decision"))
 
 
 def _preflight_line(clip_result):
@@ -85,8 +86,9 @@ def build_package(clip_result, quality, title, caption, tags,
         "music": music or "发布时在抖音曲库选原声/热门BGM（决策19）",
         "suggested_time": suggested_time or "19:30",
         "quality": quality,
-        # 高光 v4 影子对照（生产定秒仍 B1，影子只记录差异供攒样本）
+        # 高光 v4 生产定秒决策（method/reason 如实展示，回退不夸大）
         "highlight_shadow": clip_result.get("highlight_shadow"),
+        "highlight_decision": clip_result.get("highlight_decision"),
         "publish": "用户一键确认后在抖音 App 内手动发布；引擎不登录、不自动发布",
     }
     dest = Path(out_dir) / date
@@ -110,7 +112,8 @@ def build_package(clip_result, quality, title, caption, tags,
            f"- 音乐：{pkg['music']}（卡点 {clip_result.get('bgm_beat_s')}s）",
            f"- 钩子：{clip_result.get('hook_type') or '未标'}；"
            f"高光：{clip_result.get('highlight_at_s')}s "
-           f"「{clip_result.get('highlight_text') or ''}」",
+           f"「{clip_result.get('highlight_text') or ''}」"
+           f"（定秒方法 {(clip_result.get('highlight_decision') or {}).get('method') or '未记录'}）",
            f"- {_preflight_line(clip_result)}",
            f"- {_shadow_line(clip_result)}",
            f"- 建议发布时间：{pkg['suggested_time']}",

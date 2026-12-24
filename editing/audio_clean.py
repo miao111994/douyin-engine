@@ -31,25 +31,146 @@ SAMPLE_RATE = 16000
 OUTPUT_SAMPLE_RATE = 48000
 OUTPUT_CHANNELS = 2
 GTCRN_DEFAULT_THREADS = 2
+# 干湿混合（2026-12-24 E轨，监工纠正后口径）：用户 2026-12-23
+# 硬规矩「叠 BGM 前源背景音必须清除干净只留人声」，全程混合
+# 与此字面冲突，默认关（mix_ratio=1.0 纯清理，开关可开须显式
+# 配置/传参，evidence 留痕）。默认只做笑声段局部保护：笑声
+# onsets 附近清理占比降到 40% 保笑声能量（含句间笑声——谱门
+# 句间扩展门 0.22 会压扁句间笑声，混合在门后局部补回），
+# 其余段落清干净，背景音抑制不低于现行。
+DEFAULT_MIX_CLEAN_RATIO = 1.0
+LAUGH_CLEAN_RATIO = 0.4
+LAUGH_WINDOW_S = 1.2
 
 
-def _resolve_gtcrn_threads(cfg=None):
-    """config -> GTCRN 线程数。旧配置缺 audio_clean.num_threads
-    或非法值（0/负数/非数字）回保守默认 2，不崩不放开。"""
+def _audio_clean_section(cfg):
+    """config -> audio_clean 段 dict。cfg 或段非 dict（如误写成
+    字符串）一律按缺失处理回默认，不抛 AttributeError 崩渲染。"""
     if cfg is None:
         try:
             cfg = json.loads(
                 (ENGINE_DIR / "config.json").read_text(encoding="utf-8"))
         except Exception:
             cfg = {}
-    value = (cfg.get("audio_clean") or {}).get("num_threads")
+    if not isinstance(cfg, dict):
+        return {}
+    section = cfg.get("audio_clean")
+    return section if isinstance(section, dict) else {}
+
+
+def _resolve_gtcrn_threads(cfg=None):
+    """config -> GTCRN 线程数。旧配置缺 audio_clean.num_threads
+    或非法值（0/负数/非数字）回保守默认 2，不崩不放开。"""
+    value = _audio_clean_section(cfg).get("num_threads")
     if isinstance(value, bool):
         return GTCRN_DEFAULT_THREADS
     try:
         value = int(value)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return GTCRN_DEFAULT_THREADS
     return value if value >= 1 else GTCRN_DEFAULT_THREADS
+
+
+def _resolve_mix_ratio(cfg=None):
+    """config audio_clean.mix_clean_ratio -> 混合比，缺失/非法回默认
+    1.0（纯清理，硬规矩）；显式 <1.0 才开全程混合。"""
+    value = _audio_clean_section(cfg).get("mix_clean_ratio")
+    if isinstance(value, bool) or value is None:
+        return DEFAULT_MIX_CLEAN_RATIO
+    try:
+        value = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return DEFAULT_MIX_CLEAN_RATIO
+    # NaN 比较恒 False 落回默认；±inf 越界回默认
+    return value if 0.0 <= value <= 1.0 else DEFAULT_MIX_CLEAN_RATIO
+
+
+def mix_clean_dry(cleaned, raw, clean_ratio=DEFAULT_MIX_CLEAN_RATIO,
+                  laugh_onsets=None, laugh_clean_ratio=LAUGH_CLEAN_RATIO,
+                  laugh_window_s=LAUGH_WINDOW_S, sample_rate=SAMPLE_RATE):
+    """清理人声与原声干湿混合（纯函数可测）。
+
+    clean_ratio 为全程清理占比（默认 1.0 纯清理；<1.0 为显式开启
+    全程干湿混合）；
+    laugh_onsets=[(t_s,score)|t_s] 附近 [t-0.2, t+window] 清理占比
+    平滑降到 laugh_clean_ratio 保笑声能量，边缘 0.15s 余弦过渡防咔哒。
+    返回 (mixed, evidence)。"""
+    if not 0.0 <= clean_ratio <= 1.0:
+        raise ValueError(f"mix clean_ratio 越界: {clean_ratio}")
+    if not 0.0 <= laugh_clean_ratio <= 1.0:
+        raise ValueError(f"laugh_clean_ratio 越界: {laugh_clean_ratio}")
+    # sample_rate/laugh_window_s 非法（<=0/NaN/±inf/非数字）回默认：
+    # NaN 窗宽会让保护窗扩到全片，默认纯清理静默变原声混合，
+    # 触碰「清干净只留人声」硬规矩，绝不放行。
+    if isinstance(sample_rate, bool):
+        sample_rate = float(SAMPLE_RATE)
+    try:
+        sample_rate = float(sample_rate)
+    except (TypeError, ValueError, OverflowError):
+        sample_rate = float(SAMPLE_RATE)
+    if not math.isfinite(sample_rate) or sample_rate <= 0:
+        sample_rate = float(SAMPLE_RATE)
+    if isinstance(laugh_window_s, bool):
+        laugh_window_s = LAUGH_WINDOW_S
+    try:
+        laugh_window_s = float(laugh_window_s)
+    except (TypeError, ValueError, OverflowError):
+        laugh_window_s = LAUGH_WINDOW_S
+    if not math.isfinite(laugh_window_s) or laugh_window_s < 0:
+        laugh_window_s = LAUGH_WINDOW_S
+    clean = np.asarray(cleaned, dtype=np.float32)
+    dry = np.asarray(raw, dtype=np.float32)
+    n = min(len(clean), len(dry))
+    clean, dry = clean[:n], dry[:n]
+    onsets = []
+    if not isinstance(laugh_onsets, (list, tuple)):
+        laugh_onsets = []
+    for item in laugh_onsets:
+        try:
+            raw_onset = item[0] if isinstance(item, (list, tuple)) else item
+            if isinstance(raw_onset, bool):
+                continue
+            onset = float(raw_onset)
+        except (TypeError, ValueError, IndexError, OverflowError):
+            continue
+        # NaN onset 会扩窗全片、±inf 会 OverflowError 崩渲染：
+        # 非有限一律跳过，evidence 也不记 NaN/inf。
+        if math.isfinite(onset):
+            onsets.append(onset)
+    evidence = {"mix_clean_ratio": clean_ratio,
+                "laugh_clean_ratio": laugh_clean_ratio,
+                "laugh_window_s": laugh_window_s,
+                "laugh_onsets": [round(o, 3) for o in onsets]}
+    if n == 0 or (clean_ratio >= 1.0 and not onsets):
+        return clean.copy(), evidence
+    ratio = np.full(n, clean_ratio, dtype=np.float64)
+    if onsets and laugh_clean_ratio < clean_ratio:
+        # 笑声局部保护：含句间笑声（谱门 0.22 压扁处门后补回）
+        edge = max(1, int(0.15 * sample_rate))
+        duration_s = n / sample_rate
+        for onset in onsets:
+            # 先在秒域钳到 [0, duration] 再乘采样率：极大有限 onset
+            # 直接相乘会溢出 inf 崩 int()。
+            start = int(min(max(0.0, onset - 0.2), duration_s)
+                        * sample_rate)
+            end = int(min(max(0.0, onset + laugh_window_s), duration_s)
+                      * sample_rate)
+            if end <= start:
+                continue
+            seg = np.full(end - start, laugh_clean_ratio)
+            fade = min(edge, (end - start) // 2)
+            if fade > 0:
+                ramp = 0.5 - 0.5 * np.cos(
+                    np.linspace(0, math.pi, fade))
+                seg[:fade] = clean_ratio + (laugh_clean_ratio
+                                            - clean_ratio) * ramp
+                seg[-fade:] = laugh_clean_ratio + (clean_ratio
+                                                   - laugh_clean_ratio) * ramp
+            ratio[start:end] = np.minimum(ratio[start:end], seg)
+    mixed = (ratio * clean + (1.0 - ratio) * dry).astype(np.float32)
+    evidence["mix_ratio_min"] = round(float(ratio.min()), 3)
+    evidence["mix_ratio_mean"] = round(float(ratio.mean()), 3)
+    return mixed, evidence
 
 
 def _rms_db(samples):
@@ -264,7 +385,8 @@ def write_wav(path, samples, sample_rate=SAMPLE_RATE):
 
 
 def _cache_key(source, start_s, duration_s, segments, model_path,
-               alpha, floor, gate_floor):
+               alpha, floor, gate_floor, mix_ratio=None,
+               laugh_onsets=None, laugh_protect=True):
     src = Path(source).expanduser()
     stat = src.stat()
     model = Path(model_path).expanduser() if model_path else MODEL_PATH
@@ -276,7 +398,9 @@ def _cache_key(source, start_s, duration_s, segments, model_path,
         "model": str(model), "model_size": mstat.st_size if mstat else None,
         "model_mtime": mstat.st_mtime if mstat else None,
         "alpha": alpha, "floor": floor, "gate_floor": gate_floor,
-        "version": 2,
+        "mix_ratio": mix_ratio, "laugh_protect": laugh_protect,
+        "laugh_onsets": laugh_onsets,
+        "version": 3,
     }, ensure_ascii=False, sort_keys=True)
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:24]
 
@@ -285,7 +409,8 @@ def clean_source_audio(source, start_s, duration_s, out_wav=None,
                        speech_segments=None, model_path=None,
                        alpha=2.0, floor=0.05, gate_floor=0.22,
                        cache_dir=None, num_threads=None,
-                       cpu_lock_path=None):
+                       cpu_lock_path=None, mix_ratio=None,
+                       laugh_onsets=None, laugh_protect=True):
     """清理源选段背景音，只留人声。返回 (wav_path, evidence)。
 
     evidence 进 meta/QC：enabled/method/模型/参数/前后 RMS/缓存命中。
@@ -298,10 +423,16 @@ def clean_source_audio(source, start_s, duration_s, out_wav=None,
     from runtime.resource_lock import (configured_cpu_lock_path,
                                        cpu_heavy_lock)
     segments = normalize_segments(speech_segments, duration_s)
+    if mix_ratio is None:
+        mix_ratio = _resolve_mix_ratio()
+    if not 0.0 <= mix_ratio <= 1.0:
+        raise ValueError(f"mix_ratio 越界: {mix_ratio}")
     cache_wav = cache_meta = None
     if cache_dir:
         key = _cache_key(source, start_s, duration_s, segments, model_path,
-                         alpha, floor, gate_floor)
+                         alpha, floor, gate_floor, mix_ratio=mix_ratio,
+                         laugh_onsets=laugh_onsets,
+                         laugh_protect=laugh_protect)
         cache_wav = Path(cache_dir) / f"{key}.wav"
         cache_meta = Path(cache_dir) / f"{key}.json"
 
@@ -332,14 +463,17 @@ def clean_source_audio(source, start_s, duration_s, out_wav=None,
             segments=segments, model_path=model_path, alpha=alpha,
             floor=floor, gate_floor=gate_floor, cache_wav=cache_wav,
             cache_meta=cache_meta, num_threads=num_threads,
-            cpu_lock_path=lock_path)
+            cpu_lock_path=lock_path, mix_ratio=mix_ratio,
+            laugh_onsets=laugh_onsets, laugh_protect=laugh_protect)
 
 
 def _clean_source_audio_locked(source, start_s, duration_s, out_wav=None,
                                segments=None, model_path=None,
                                alpha=2.0, floor=0.05, gate_floor=0.22,
                                cache_wav=None, cache_meta=None,
-                               num_threads=None, cpu_lock_path=None):
+                               num_threads=None, cpu_lock_path=None,
+                               mix_ratio=DEFAULT_MIX_CLEAN_RATIO,
+                               laugh_onsets=None, laugh_protect=True):
     raw = extract_source_audio(source, start_s, duration_s)
     enhanced = gtcrn_denoise(raw, model_path=model_path,
                              num_threads=num_threads,
@@ -347,6 +481,20 @@ def _clean_source_audio_locked(source, start_s, duration_s, out_wav=None,
     cleaned, gate_evidence = spectral_gate(
         enhanced, speech_segments=segments, alpha=alpha, floor=floor,
         gate_floor=gate_floor)
+    # 干湿混合 + 笑声保护：笑声 onset 未给且保护开时 YAMNet 自动检
+    # （原声上检，清理后笑声已被压）；检测失败明确报错不静默跳过。
+    if laugh_protect and laugh_onsets is None:
+        try:
+            from editing.laughter import laughter_onsets, laughter_series
+            laugh_onsets = laughter_onsets(laughter_series(raw))
+        except Exception as exc:
+            raise RuntimeError(
+                f"笑声保护 onset 检测失败: {exc}（不静默跳过；"
+                "确需关用 laugh_protect=False）") from exc
+    cleaned, mix_evidence = mix_clean_dry(
+        cleaned, raw, clean_ratio=mix_ratio,
+        laugh_onsets=laugh_onsets if laugh_protect else None)
+    mix_evidence["laugh_protect"] = bool(laugh_protect)
     # 防削波：只在峰值超限时整体缩放，不做响度归一（混音链 loudnorm 负责）
     peak = float(np.max(np.abs(cleaned))) if len(cleaned) else 0.0
     peak_scale = 0.99 / peak if peak > 0.99 else 1.0
@@ -380,6 +528,7 @@ def _clean_source_audio_locked(source, start_s, duration_s, out_wav=None,
                 {"audio_clean": {"num_threads": num_threads}})),
         "cache_hit": False,
         **gate_evidence,
+        **mix_evidence,
     }
     if cache_meta:
         cache_meta.parent.mkdir(parents=True, exist_ok=True)

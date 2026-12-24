@@ -1,19 +1,22 @@
-"""高光 v4 影子运行（2026-12-22 用户拍板）。
+"""高光 v4 判读与记录（2026-12-22 影子运行，2026-12-24 转生产）。
 
-v4 盲测 n=60：双判集成 22/60、中位误差 2.70s，全面优于生产
-B1（6/60、9.23s），但九门只过八——集成未证明比 A 单判（23/60）
-强。用户决定：单判影子运行，双判只作分歧弃权信号，不切生产。
+v4 盲测 n=60：单判 23/60、中位误差 2.70s，全面优于 B1
+（6/60、9.23s）。2026-12-22 起单判影子运行攒对照样本；
+2026-12-24 用户授权转生产：渲染前判读决策（pipeline 两段式
+highlight-prepare -> agent 判读 -> edit 注入 ranking），
+双判分歧/低置信/无判读/解析失败一律回退 B1 并留痕。
 
 本模块纪律：
-- 生产定秒仍 B1（pipeline 的 highlight_at_s 原样不动），影子只
-  并行记录 v4 单判（A）定秒与 B1 的差异，攒真实样本对照；
 - 双判（A/B 独立打乱）只产出 agreement / 分歧弃权信号，不做
   Borda 融合定秒、不派第三判（省额度，信号价值在挡坏定秒）；
 - judge 由生产方注入 agent 判读（零付费，引擎不调付费 API）；
-  无 judge 时落盘 pending 记录（packet+prompt+mapping），agent
-  事后用 complete_pending_shadow 补判，影子不阻塞出片；
+  旧 pending 记录仍可 complete_pending_shadow 补判（历史审计），
+  转生产后正常流程不再产生 pending；
+- production.method 写实际定秒方法（v4/b1_fallback/manual，
+  旧记录缺省 B1），不许写死冒充；
 - 任何失败只记 status=error，绝不抛给 pipeline 阻断生产。
 """
+import fcntl
 import hashlib
 import json
 import subprocess
@@ -33,11 +36,19 @@ def resolve_log_path(log_path=None):
 
 
 def append_shadow_log(record, log_path=None):
-    """影子记录追加落盘 JSONL，返回日志路径字符串。"""
+    """影子记录追加落盘 JSONL（文件锁串行，防多进程交错写坏行），
+    返回日志路径字符串。"""
     path = resolve_log_path(log_path)
     path.parent.mkdir(parents=True, exist_ok=True)
-    with path.open("a", encoding="utf-8") as fh:
-        fh.write(json.dumps(record, ensure_ascii=False) + "\n")
+    line = json.dumps(record, ensure_ascii=False) + "\n"
+    with path.open("a+", encoding="utf-8") as fh:
+        fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+        try:
+            fh.seek(0, 2)
+            fh.write(line)
+            fh.flush()
+        finally:
+            fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
     return str(path)
 
 
@@ -210,13 +221,16 @@ def _diff(production_at_s, shadow_at_s):
 
 
 def _base_record(clip_id, source, template, category, duration_s,
-                 production_at_s, production_text):
+                 production_at_s, production_text,
+                 production_method="B1", fallback_reason=None):
     return {
         "ts": datetime.now(timezone.utc).isoformat(timespec="seconds"),
         "clip_id": clip_id, "source": source, "template": template,
         "category": category, "duration_s": duration_s,
-        "production": {"method": "B1", "at_s": production_at_s,
-                       "text": production_text or ""},
+        "production": {"method": production_method,
+                       "at_s": production_at_s,
+                       "text": production_text or "",
+                       "fallback_reason": fallback_reason},
         "shadow": {"method": "v4_single_judge", "status": "pending",
                    "at_s": None, "anchor_s": None, "proposition": None,
                    "confidence": None, "abstain": None, "top3_at_s": []},
@@ -276,13 +290,51 @@ def _judge_and_fill(record, result, judge_a, judge_b, duration_s,
     return record
 
 
+def build_judged_record(*, result, judge_a=None, judge_b=None,
+                        duration_s, desc=None, seed=0,
+                        clip_id="", source="", template="",
+                        category="mixed", production_at_s=None,
+                        production_text="", production_method="B1",
+                        fallback_reason=None, signals_meta=None):
+    """用已算好的 v4 result（prepare 段候选池）+ judge 判读，
+    组装一条已判读记录（不落盘）。转生产渲染前决策用：候选池与
+    seed 必须与 prepare 出的 packet 一致，ranking 字母才对得上，
+    不能在 edit 段重算池子冒充。judge 失败不抛（记 judge_errors）。"""
+    record = _base_record(clip_id, source, template, category,
+                          duration_s, production_at_s, production_text,
+                          production_method=production_method,
+                          fallback_reason=fallback_reason)
+    record["subtype"] = result.get("subtype")
+    record["pool_size"] = result.get("pool_size") or len(
+        result.get("rerank_pool") or [])
+    if signals_meta is not None:
+        record["signals"] = signals_meta
+    pool = result.get("rerank_pool") or []
+    if not pool:
+        record["shadow"]["status"] = "no_candidates"
+        record["dual"]["decision"] = "no_candidates"
+    elif "romance_no_aligned_or_complete_span" in (
+            result.get("abstain_reasons") or []):
+        record["shadow"].update(status="abstain", abstain=True)
+        record["dual"].update(agreement="unknown", abstain_signal=True,
+                              decision="structural_abstain")
+    elif judge_a is None and judge_b is None:
+        record["shadow"]["status"] = "no_judge"
+        record["dual"]["decision"] = "no_judge"
+    else:
+        _judge_and_fill(record, result, judge_a, judge_b,
+                        duration_s, desc, seed)
+    return record
+
+
 def run_shadow(*, duration_s, segments=None, category="mixed",
                desc=None, production_at_s=None, production_text="",
                clip_id="", source="", template="",
                judge_a=None, judge_b=None, rms=None, frame_diff=None,
                laugh_feat=None, extra_laugh_onsets=None,
                media_path=None, media_start_s=0.0,
-               log_path=None, write_log=True):
+               log_path=None, write_log=True,
+               production_method="B1", fallback_reason=None):
     """跑一轮 v4 影子定秒并落盘。永不抛异常（失败记 error）。
 
     segments 为成片相对秒分句 [{start,end,text}]。judge_a/b 为
@@ -291,7 +343,9 @@ def run_shadow(*, duration_s, segments=None, category="mixed",
     pending 的 packet/mapping 大字段，完整件在日志里）。
     """
     record = _base_record(clip_id, source, template, category,
-                          duration_s, production_at_s, production_text)
+                          duration_s, production_at_s, production_text,
+                          production_method=production_method,
+                          fallback_reason=fallback_reason)
     # 信号口径与盲测对齐：未注入的信号从源片段现提取
     # （RMS/帧差/laugh_feat/YAMNet 笑声），提取失败只记不阻断。
     if media_path and (rms is None or frame_diff is None
@@ -380,14 +434,10 @@ def complete_pending_shadow(log_path=None, clip_id=None,
         raise ValueError("补判须注入 judge_a 或 judge_b")
     path = resolve_log_path(log_path)
     pending = None
-    if path.exists():
-        for line in path.read_text(encoding="utf-8").splitlines():
-            if not line.strip():
-                continue
-            rec = json.loads(line)
-            if rec.get("shadow", {}).get("status") == "pending_judge" \
-                    and (clip_id is None or rec.get("clip_id") == clip_id):
-                pending = rec
+    for rec in _read_shadow_log(log_path):
+        if rec.get("shadow", {}).get("status") == "pending_judge" \
+                and (clip_id is None or rec.get("clip_id") == clip_id):
+            pending = rec
     if pending is None:
         raise ValueError(f"日志 {path} 无 pending_judge 记录"
                          f"（clip_id={clip_id}）")
@@ -419,7 +469,13 @@ def _read_shadow_log(log_path=None):
     if not path.exists():
         return []
     out = []
-    for line in path.read_text(encoding="utf-8").splitlines():
+    with path.open("r", encoding="utf-8") as fh:
+        fcntl.flock(fh.fileno(), fcntl.LOCK_SH)
+        try:
+            lines = fh.read().splitlines()
+        finally:
+            fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+    for line in lines:
         if line.strip():
             out.append(json.loads(line))
     return out
@@ -447,18 +503,39 @@ def latest_shadow_record(log_path=None, clip_id=None):
     return found
 
 
-def format_shadow_line(shadow):
-    """QC/确认包展示一行：B1 vs 影子差异 + 双判信号。"""
-    if not shadow:
-        return "高光影子（v4单判）：未记录"
-    if shadow.get("enabled") is False or \
-            shadow.get("shadow", {}).get("status") == "disabled":
-        return "高光影子（v4单判）：已由开关关闭"
+def format_shadow_line(shadow, decision=None):
+    """QC/确认包展示一行：生产定秒方法/秒数 + v4 判读与回退原因。
+
+    decision 为 meta.highlight_decision（转生产后）；旧记录无
+    decision 时按 production.method 如实展示，不冒充 v4 定秒。"""
+    if not shadow and not decision:
+        return "高光定秒：未记录"
+    shadow = shadow or {}
     sh = shadow.get("shadow") or {}
     prod = shadow.get("production") or {}
     dual = shadow.get("dual") or {}
     diff = shadow.get("diff") or {}
     status = sh.get("status")
+    if shadow.get("enabled") is False or status == "disabled":
+        method = (decision or {}).get("method") or prod.get("method") or "B1"
+        at = (decision or {}).get("at_s", prod.get("at_s"))
+        return (f"高光定秒：v4 已由开关关闭，生产定秒 {method} {at}s")
+    if decision:
+        method = decision.get("method")
+        at = decision.get("at_s")
+        if method == "v4":
+            signal = ("双判一致" if dual.get("agreement") == "same_peak"
+                      else "单判")
+            return (f"高光定秒：生产定秒 v4 {at}s（{signal}，"
+                    f"置信 {decision.get('confidence')}）"
+                    f"「{sh.get('proposition') or ''}」；"
+                    f"B1 基线 {decision.get('b1_at_s')}s")
+        if method == "manual":
+            return f"高光定秒：生产定秒 manual {at}s（人工指定，判读不覆盖）"
+        return (f"高光定秒：生产定秒 B1回退 {at}s"
+                f"（原因：{decision.get('reason')}）；"
+                f"v4 判读 {sh.get('at_s')}s/{status or '未判'}")
+    prod_method = prod.get("method") or "B1"
     if status in ("ok", "abstain"):
         delta = diff.get("delta_s")
         delta_txt = f"{delta:+.2f}s" if delta is not None else "—"
@@ -466,9 +543,10 @@ def format_shadow_line(shadow):
         signal = ("双判分歧弃权信号" if dual.get("abstain_signal")
                   else "双判一致" if dual.get("agreement") == "same_peak"
                   else "单判无双判对照")
-        return (f"高光影子（v4单判）：{sh.get('at_s')}s"
-                f"「{sh.get('proposition') or ''}」vs 生产B1 "
-                f"{prod.get('at_s')}s，差 {delta_txt}（{same}）；{signal}"
-                f"{'；影子弃权' if sh.get('abstain') else ''}")
-    return (f"高光影子（v4单判）：{status or '未记录'}"
-            f"（生产B1 {prod.get('at_s')}s 不受影响）")
+        return (f"高光定秒：生产定秒 {prod_method} {prod.get('at_s')}s；"
+                f"v4 判读 {sh.get('at_s')}s"
+                f"「{sh.get('proposition') or ''}」，差 {delta_txt}"
+                f"（{same}）；{signal}"
+                f"{'；v4弃权' if sh.get('abstain') else ''}")
+    return (f"高光定秒：生产定秒 {prod_method} {prod.get('at_s')}s；"
+            f"v4 判读 {status or '未记录'}")

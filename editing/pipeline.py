@@ -74,6 +74,17 @@ class EditSpec:
     crf: int = 22  # 19时42s成片31MB过大,22保质感且体积可预览
     allow_lowres_source: bool = False  # 低清横屏源显式放行(默认拦,见source_framing_ok)
     focus_x: float = 0.5  # 横屏9:16主体裁切的水平焦点（源宽比例）
+    # 人脸跟踪构图（2026-12-24 用户授权第2块）：横屏源默认启用，
+    # YuNet 检测主主体轨迹驱动 crop x 逐帧跟随，双人持续共存上下
+    # 分屏；检出率<0.5/竖屏源/模型缺失/跟踪异常一律回退静态
+    # focus_x 并在 meta.face_track 记录实际模式与原因，不静默。
+    # face_track_manual=True（CLI --focus-x 显式给出）时人工焦点
+    # 优先，不跑跟踪。face_track_result 由 resolve_face_track 在
+    # render 前填充，build_filter 只消费（保持纯函数可测）。
+    face_track_enabled: bool = True
+    face_track_manual: bool = False
+    face_track_min_detect_rate: float = 0.5
+    face_track_result: dict = field(default_factory=dict, repr=False)
     kicker: str = ""      # 标题上方小字（系列/钩子层级）
     bgm_path: str = ""    # 背景音乐文件（确认包预览必须能听到）
     bgm_title: str = ""   # 曲目名（发布时优先抖音曲库同曲）
@@ -90,6 +101,24 @@ class EditSpec:
     audio_clean_alpha: float = 2.0    # 谱门控强度（798 实测口径）
     audio_clean_floor: float = 0.05   # 谱门控增益下限
     audio_clean_gate_floor: float = 0.22  # 句间扩展门下限
+    # 干湿混合（2026-12-24 第5块）：None=走 config（默认 1.0 纯清理，
+    # 硬规矩「清干净只留人声」）；显式 <1.0 才开全程混合，meta 留痕。
+    # 笑声保护默认开：笑声段局部降清理占比保能量（保人声反应，
+    # 非背景音，不违反硬规矩）；--no-laugh-protect 可关。
+    audio_mix_ratio: object = None
+    audio_laugh_protect: bool = True
+    # 逐片自适应调色（2026-12-24 第3块）：render 前 resolve_color_grade
+    # 测实际裁切窗→专属参数→离线模拟复测，加强一轮仍超标 verdict=
+    # fail 进 QC 拦截。开关关闭回旧固定配方逐字一致；color_grade_manual
+    # 为人工滤镜串（优先于自适应）。正常片参数与旧配方逐字一致。
+    color_grade_enabled: bool = True
+    color_grade_manual: str = ""
+    color_grade_result: dict = field(default_factory=dict, repr=False)
+    # 金标质检（2026-12-24 第4块）：gate 标题像素/字幕起音检查开关，
+    # meta.quality_golden 记录；voice_onsets 为转写分句起音（成片
+    # 相对秒），字幕起音对齐的真值（不只喂笑声 onset）。
+    quality_golden_enabled: bool = True
+    voice_onsets: list = field(default_factory=list)
     bgm_beat_s: float = -1.0   # 卡点秒（成片时间轴），-1=未标
     highlight_at_s: float = -1.0  # 高光点秒（成片时间轴）
     highlight_text: str = ""      # 高光强调字（如「就是这句！」）
@@ -118,17 +147,28 @@ class EditSpec:
     use_hyperframes: bool = True
     packaging_style: str = "highlight"  # highlight/editorial/kinetic
     title_accent: str = ""              # 标题强调词（空=不强调，不硬凑）
-    # 高光 v4 影子运行（2026-12-22 用户拍板）：生产定秒仍 B1
-    # （highlight_at_s 不变），v4 单判并行记录影子定秒+双判分歧
-    # 弃权信号，日志落盘对照；失败不阻断生产。judge 由 agent 注入，
-    # 未注入时落 pending 记录待补判。开关关闭则不跑不落日志。
+    # 高光 v4 转生产（2026-12-24 用户授权，judge-sync-design 两段式）：
+    # highlight-prepare 出判读包 ctx，agent 判读写 ranking，edit 渲染前
+    # 校验指纹+解析判读+decide_from_shadow_record 定秒，驱动
+    # highlight_at_s 与 BGM 卡点。双判分歧/低置信/无判读/解析失败/
+    # 指纹不一致一律回退 B1 并在 meta 标 method/reason/low_confidence，
+    # 渲染不阻断。manual（highlight_manual 或显式 highlight_at_s 且
+    # 无判读注入）最高优先。开关关闭回到纯 B1（manual/B1 基线）旧行为，
+    # 不判读不落日志。highlight_shadow_enabled 为旧字段名兼容保留，
+    # highlight_v4_enabled 非 None 时以它为准。
     highlight_shadow_enabled: bool = True
+    highlight_v4_enabled: object = None  # None=跟随 highlight_shadow_enabled
     highlight_shadow_log: str = ""     # 空=data/highlight_shadow.jsonl
     shadow_judge_a: object = field(default=None, repr=False)
     shadow_judge_b: object = field(default=None, repr=False)
     shadow_desc: str = ""              # desc/标题证据（空=用 title）
     shadow_category: str = ""          # 空=按 template 映射
     shadow_segments: list = field(default_factory=list)  # 成片相对秒分句，空=用 subtitles
+    highlight_context: dict = field(default_factory=dict)  # prepare 产物 ctx
+    highlight_ranking_a: str = ""      # agent A 判读 ranking JSON 路径
+    highlight_ranking_b: str = ""      # agent B 判读 ranking JSON 路径
+    highlight_manual: bool = False     # --highlight-at 显式人工定秒
+    highlight_min_confidence: float = 0.45
 
     def validate(self):
         if self.template not in TEMPLATES:
@@ -253,7 +293,14 @@ def build_filter(spec, src_w, src_h, ass_path="", burn_text=True):
     burn_text=False 时只出干净底片（裁切/调色），标题/字幕/高光章
     交 HyperFrames 包装层，避免双层字幕。"""
     aspect = src_w / src_h
+    # 调色串由 resolve_color_grade 渲染前填充（build_filter 纯函数只
+    # 消费）；开关关闭/未 resolve 时旧固定配方逐字一致。正常片
+    # grade_params 返回的 BASE_FILTER 与旧配方逐字相同。
     grade = "eq=saturation=1.05:contrast=1.03:brightness=0.01,unsharp=5:5:0.4"
+    if spec.color_grade_enabled:
+        grade = (spec.color_grade_manual
+                 or (spec.color_grade_result or {}).get("filter")
+                 or grade)
     title = ""
     if spec.title and burn_text:
         # 用户驳回反馈(2026-12-21):标题是设计元素,不是简单白字;
@@ -309,11 +356,668 @@ def build_filter(spec, src_w, src_h, ass_path="", burn_text=True):
               f"scale={OUT_W}:{OUT_H}:flags=lanczos,{grade}{title}{caption}[v]")
         mode = "crop_9_16"
     else:  # landscape: TRUE 9:16 subject crop, no blur-fill/letterbox/4:5
-        fx = min(max(spec.focus_x, 0.0), 1.0)
-        fc = (f"[0:v]fps=30,{pre}crop='ih*9/16':ih:'max(0,min(iw-ih*9/16,{fx}*iw-ih*9/32))':0,"
-              f"scale={OUT_W}:{OUT_H}:flags=lanczos,{grade}{title}{caption}[v]")
+        # reframe 取值保持 crop_9_16_landscape（QC gate 只认此值）；
+        # 实际构图模式（follow/split/static_fallback）记 meta.face_track。
         mode = "crop_9_16_landscape"
+        ft = spec.face_track_result or {}
+        # pre 裁底后有效高：轨迹钳制与 crop 宽都以裁后 ih 为准
+        eff_h = int(src_h * (1 - r) // 2 * 2) if r > 0 else src_h
+        if ft.get("mode") == "split" and len(ft.get("tracks") or []) == 2:
+            # 双人上下分屏：每半 1080x960，crop 宽=eff_h*9/8；
+            # grade/title/caption 在 vstack 后只叠一次。
+            from editing.face_track import crop_x_expression
+            exprs = []
+            for track in ft["tracks"]:
+                raw = crop_x_expression(track, src_w, eff_h * 9 / 8)
+                exprs.append("max(0\\,min(iw-ih*9/8\\,"
+                             + raw.replace(",", "\\,") + "))")
+            fc = (f"[0:v]fps=30,{pre}split=2[ft0][ft1];"
+                  f"[ft0]crop='ih*9/8':ih:'{exprs[0]}':0,"
+                  f"scale={OUT_W}:{OUT_H // 2}:flags=lanczos[fttop];"
+                  f"[ft1]crop='ih*9/8':ih:'{exprs[1]}':0,"
+                  f"scale={OUT_W}:{OUT_H // 2}:flags=lanczos[ftbot];"
+                  f"[fttop][ftbot]vstack=inputs=2,"
+                  f"{grade}{title}{caption}[v]")
+        elif ft.get("mode") == "follow" and ft.get("trajectory"):
+            from editing.face_track import crop_x_expression
+            raw = crop_x_expression(ft["trajectory"], src_w,
+                                    eff_h * 9 / 16)
+            expr = ("max(0\\,min(iw-ih*9/16\\,"
+                    + raw.replace(",", "\\,") + "))")
+            fc = (f"[0:v]fps=30,{pre}crop='ih*9/16':ih:'{expr}':0,"
+                  f"scale={OUT_W}:{OUT_H}:flags=lanczos,"
+                  f"{grade}{title}{caption}[v]")
+        else:  # 静态回退：与跟踪上线前表达式逐字一致
+            fx = min(max(spec.focus_x, 0.0), 1.0)
+            fc = (f"[0:v]fps=30,{pre}crop='ih*9/16':ih:'max(0,min(iw-ih*9/16,{fx}*iw-ih*9/32))':0,"
+                  f"scale={OUT_W}:{OUT_H}:flags=lanczos,{grade}{title}{caption}[v]")
     return fc, mode
+
+
+def resolve_face_track(spec, src, src_w, src_h):
+    """渲染前人脸跟踪解析：填充 spec.face_track_result，返回 meta dict。
+
+    横屏（aspect>0.75）默认启用；关闭/人工 focus_x/竖屏/模型缺失/
+    检出率不足/跟踪异常一律回退静态 focus_x，meta 标 mode=
+    static_fallback + reason，绝不静默。crop_bottom_ratio>0 时轨迹
+    cx 按裁底后有效高重算钳制（裁切窗变窄，脸不贴边）。"""
+    import time as _time
+    r = min(max(spec.crop_bottom_ratio, 0.0), 0.2)
+    eff_h = int(src_h * (1 - r) // 2 * 2) if r > 0 else src_h
+    meta = {"enabled": bool(spec.face_track_enabled),
+            "mode": "static_fallback", "reason": None,
+            "detect_rate": None, "n_frames": None, "mean_score": None,
+            "split_rate": None, "cx_min": None, "cx_max": None,
+            "elapsed_s": 0.0, "focus_x": spec.focus_x,
+            "crop_bottom_ratio": r, "effective_h": eff_h}
+    spec.face_track_result = {}
+    if not spec.face_track_enabled:
+        meta["reason"] = "disabled"
+        return meta
+    if spec.face_track_manual:
+        meta["reason"] = "manual_focus_x"
+        return meta
+    if src_w / src_h <= 0.75:
+        meta["reason"] = "vertical_source"
+        return meta
+    from editing import face_track as _ft
+    if not Path(_ft.MODEL_PATH).exists():
+        meta["reason"] = "model_missing"
+        return meta
+    t0 = _time.monotonic()
+    try:
+        result = _ft.track_subject(
+            src, spec.start_s, spec.duration_s,
+            min_detect_rate=spec.face_track_min_detect_rate)
+    except FileNotFoundError:
+        meta["reason"] = "model_missing"
+        meta["elapsed_s"] = round(_time.monotonic() - t0, 2)
+        return meta
+    except Exception as exc:  # 跟踪失败不阻断渲染，回退留痕
+        meta["reason"] = f"track_error:{type(exc).__name__}"
+        meta["elapsed_s"] = round(_time.monotonic() - t0, 2)
+        return meta
+    meta["elapsed_s"] = round(_time.monotonic() - t0, 2)
+    if result is None:
+        meta["reason"] = "low_detect_rate"
+        return meta
+    # 裁底坐标系：cx 钳制按裁后有效高重算（全高口径偏宽会贴边）
+    def reclamp(traj, crop_w):
+        lo = crop_w / 2.0 / src_w
+        hi = 1.0 - lo
+        return [{**p, "cx": min(max(p["cx"], lo), hi)} for p in traj]
+    mode = result.get("mode", "follow")
+    trajectory = reclamp(result["trajectory"], eff_h * 9 / 16)
+    tracks = None
+    if mode == "split" and len(result.get("tracks") or []) == 2:
+        if eff_h * 9 / 8 >= src_w:
+            # 分屏半窗比源还宽（近方图）：降级单人跟随并留痕
+            mode = "follow"
+            meta["reason"] = "split_window_too_wide"
+        else:
+            tracks = [reclamp(t, eff_h * 9 / 8)
+                      for t in result["tracks"]]
+    spec.face_track_result = {"mode": mode, "trajectory": trajectory,
+                              "tracks": tracks}
+    cxs = [p["cx"] for p in trajectory]
+    meta.update({"mode": mode, "detect_rate": result.get("detect_rate"),
+                 "n_frames": result.get("n_frames"),
+                 "mean_score": result.get("mean_score"),
+                 "split_rate": result.get("split_rate"),
+                 "split_motion_std": result.get("split_motion_std"),
+                 "cx_min": round(min(cxs), 4) if cxs else None,
+                 "cx_max": round(max(cxs), 4) if cxs else None})
+    return meta
+
+
+# ---------- 逐片自适应调色：render 前 resolve（第3块） ----------
+# 测量对象是实际裁切窗（监工 R1）：抽源选段帧后按构图模式裁到
+# 成片实际窗口（follow 用轨迹中位 cx、split 双窗分别测取偏色更
+# 差者、静态用 focus_x、竖屏居中窗），crop_bottom 裁底同步。
+# 复测走监工路径 (a)：采样帧离线模拟配方（numpy 通道增益/eq
+# 近似）迭代，禁止整片重渲复测（R6）；加强一轮叠加 verify delta
+# 重建滤镜串，第二轮仍超标 verdict=fail 进 gate 硬项拦截。
+
+def _grade_crop_windows(spec, src_w, src_h):
+    """实际裁切窗列表 [(x0_frac, x1_frac, y1_frac, label)]（源坐标比例）。"""
+    r = min(max(spec.crop_bottom_ratio, 0.0), 0.2)
+    eff_h = int(src_h * (1 - r) // 2 * 2) if r > 0 else src_h
+    y1 = eff_h / src_h
+    if src_w / src_h <= 0.75:  # 竖屏居中 9:16 窗
+        crop_w = min(src_w, eff_h * 9 / 16)
+        x0 = (src_w - crop_w) / 2 / src_w
+        return [(x0, x0 + crop_w / src_w, y1, "vertical_center")]
+    ft = spec.face_track_result or {}
+    if ft.get("mode") == "split" and len(ft.get("tracks") or []) == 2:
+        crop_w = eff_h * 9 / 8
+        wins = []
+        for i, track in enumerate(ft["tracks"]):
+            cxs = sorted(pt["cx"] for pt in track)
+            cx = cxs[len(cxs) // 2] if cxs else 0.5
+            x0 = min(max(cx * src_w - crop_w / 2, 0), src_w - crop_w)
+            wins.append((x0 / src_w, (x0 + crop_w) / src_w, y1,
+                         f"split_{i}"))
+        return wins
+    crop_w = eff_h * 9 / 16
+    if ft.get("mode") == "follow" and ft.get("trajectory"):
+        cxs = sorted(pt["cx"] for pt in ft["trajectory"])
+        cx, label = cxs[len(cxs) // 2], "follow_median"
+    else:
+        cx, label = min(max(spec.focus_x, 0.0), 1.0), "static_focus"
+    x0 = min(max(cx * src_w - crop_w / 2, 0), src_w - crop_w)
+    return [(x0 / src_w, (x0 + crop_w) / src_w, y1, label)]
+
+
+def _crop_frames(frames, window):
+    x0f, x1f, y1f, _ = window
+    out = []
+    for f in frames:
+        h, w = f.shape[:2]
+        x0, x1 = int(x0f * w), max(int(x1f * w), int(x0f * w) + 8)
+        y1 = max(int(y1f * h), 8)
+        out.append(f[:y1, x0:x1])
+    return out
+
+
+def _simulate_grade(frames, params):
+    """采样帧离线模拟调色配方（复测用，不重渲整片）。
+
+    通道增益/brightness 线性精确；contrast 绕 128、saturation
+    向 luma 混合为 ffmpeg eq 近似；hqdn3d 降噪不模拟（只影响
+    噪声/clarity，不影响偏色/曝光判定口径）。"""
+    import numpy as np
+    gains = params.get("wb_gains") or [1.0, 1.0, 1.0]
+    brightness = params.get("brightness", 0.01)
+    contrast = params.get("contrast", 1.03)
+    saturation = params.get("saturation", 1.05)
+    out = []
+    for f in frames:
+        a = f * np.array(gains, dtype=np.float64)
+        a = (a - 128.0) * contrast + 128.0 + (brightness - 0.01) * 255.0
+        luma = (0.299 * a[..., 0] + 0.587 * a[..., 1]
+                + 0.114 * a[..., 2])[..., None]
+        a = luma + (a - luma) * (saturation / 1.05)
+        out.append(np.clip(a, 0, 255))
+    return out
+
+
+def _rebuild_grade_filter(params):
+    """参数 dict -> 滤镜串（加强轮叠加 delta 后重建，格式同
+    color_grade.grade_params 输出）。"""
+    from editing.color_grade import BASE_UNSHARP
+    parts = []
+    if params.get("hqdn3d"):
+        luma, chroma = params["hqdn3d"][0], params["hqdn3d"][1]
+        parts.append(f"hqdn3d={luma:.2f}:{chroma:.2f}:3:2")
+    gains = params.get("wb_gains")
+    if gains and any(abs(g - 1.0) >= 0.01 for g in gains):
+        parts.append(f"colorchannelmixer=rr={gains[0]:.4f}"
+                     f":gg={gains[1]:.4f}:bb={gains[2]:.4f}")
+    parts.append(f"eq=saturation={params.get('saturation', 1.05)}"
+                 f":contrast={params.get('contrast', 1.03)}"
+                 f":brightness={params.get('brightness', 0.01)}")
+    parts.append(BASE_UNSHARP)
+    return ",".join(parts)
+
+
+def resolve_color_grade(spec, src, src_w, src_h):
+    """渲染前调色解析：填充 spec.color_grade_result，返回 meta dict。
+
+    开关关闭/人工配方/测量失败一律回退旧配方并标 mode/reason，
+    不阻断渲染。meta 四件套：enabled/mode/reason/measured/params/
+    rounds/verdict/elapsed_s。"""
+    import time as _time
+    t0 = _time.monotonic()
+    meta = {"enabled": bool(spec.color_grade_enabled), "mode": "legacy",
+            "reason": None, "measured": None, "params": {},
+            "filter": None, "rounds": 0, "verdict": "pass",
+            "verify_detail": None, "window": None, "elapsed_s": 0.0}
+    spec.color_grade_result = {}
+    if not spec.color_grade_enabled:
+        meta["reason"] = "disabled"
+        return meta
+    if spec.color_grade_manual:
+        meta.update({"mode": "manual", "filter": spec.color_grade_manual,
+                     "reason": "manual_filter"})
+        spec.color_grade_result = {"filter": spec.color_grade_manual}
+        return meta
+    from editing import color_grade as _cg
+    try:
+        frames = _cg.sample_segment_frames(src, spec.start_s,
+                                           spec.duration_s)
+        if not frames:
+            raise ValueError("no_frames")
+        windows = _grade_crop_windows(spec, src_w, src_h)
+        measured = []
+        for win in windows:
+            cropped = _crop_frames(frames, win)
+            m = _cg.measure_frames(cropped)
+            if m.get("ok"):
+                measured.append((win, cropped, m))
+        if not measured:
+            raise ValueError("measure_failed")
+        # split 双窗取偏色更差者（口径写死，meta.window 留痕）
+        win, cropped, m = max(
+            measured, key=lambda x: max(abs(x[2]["cast_du"]),
+                                        abs(x[2]["cast_dv"])))
+        template = {"romantic": "romance"}.get(spec.template,
+                                               spec.template)
+        graded = _cg.grade_params(m, template=template)
+        params = dict(graded["params"])
+        filt = graded["filter"]
+        rounds = 1
+        after = _cg.measure_frames(_simulate_grade(cropped, params)) \
+            if params else m
+        verdict = _cg.verify_grade(m, after, round_no=1)
+        if verdict["status"] == "strengthen":
+            # 加强一轮：叠加 delta（增益相乘、brightness 相加）重建
+            delta = verdict.get("delta") or {}
+            if delta.get("wb_gains_extra"):
+                base = params.get("wb_gains") or [1.0, 1.0, 1.0]
+                params["wb_gains"] = [
+                    round(min(max(b * e, _cg.GAIN_MIN), _cg.GAIN_MAX), 4)
+                    for b, e in zip(base, delta["wb_gains_extra"])]
+            if delta.get("brightness_delta"):
+                params["brightness"] = round(
+                    params.get("brightness", _cg.BASE_BRIGHTNESS)
+                    + delta["brightness_delta"], 4)
+            filt = _rebuild_grade_filter(params)
+            rounds = 2
+            after = _cg.measure_frames(_simulate_grade(cropped, params))
+            verdict = _cg.verify_grade(m, after, round_no=2)
+        meta.update({
+            "mode": "adaptive" if graded["changed"] or rounds == 2
+                    else "legacy",
+            "reason": "；".join(graded["reasons"]),
+            "measured": {k: (round(v, 3) if isinstance(v, float) else v)
+                         for k, v in m.items()
+                         if k not in ("channel_mean",)},
+            "params": params, "filter": filt, "rounds": rounds,
+            "verdict": "fail" if verdict["status"] == "fail" else "pass",
+            "verify_detail": verdict.get("detail"),
+            "window": win[3]})
+        spec.color_grade_result = {"filter": filt, "params": params}
+    except Exception as exc:  # 测量异常回退旧配方，不阻断渲染
+        meta.update({"mode": "legacy_fallback",
+                     "reason": f"measure_error:{type(exc).__name__}:{exc}"})
+        spec.color_grade_result = {}
+    meta["elapsed_s"] = round(_time.monotonic() - t0, 2)
+    return meta
+
+
+# ---------- 高光 v4 转生产：prepare 上下文 + 渲染前决策 ----------
+# 设计：hidden_files/task-state/judge-sync-design.md（两段式、agent
+# 在环、渲染前决策）。决策必须在 build_filter 之前完成，定秒才
+# 真正驱动高光贴纸/HyperFrames highlight_at 与 BGM 卡点。
+
+def _highlight_category(template, category=""):
+    return category or ("romantic" if template == "romantic" else "humor")
+
+
+def _segments_fingerprint(segments):
+    import hashlib
+    canon = [{"start": round(float(s.get("start", 0)), 3),
+              "end": round(float(s.get("end", 0)), 3),
+              "text": str(s.get("text", "")).replace("**", "").strip()}
+             for s in (segments or [])]
+    return hashlib.sha256(json.dumps(
+        canon, ensure_ascii=False, sort_keys=True).encode()).hexdigest()
+
+
+def highlight_context_fingerprint(source, start_s, duration_s, segments,
+                                  desc, template):
+    """ctx 指纹：源身份（路径+size+mtime）+选段+分句哈希+desc+模板。
+    prepare 与 edit 任一对不上即 context_mismatch 回退 B1。"""
+    import hashlib
+    src = Path(source).expanduser()
+    try:
+        st = src.stat()
+        ident = f"{src.resolve()}|{st.st_size}|{st.st_mtime_ns}"
+    except OSError:
+        ident = f"{src}|missing"
+    raw = "|".join([ident, str(float(start_s)), str(float(duration_s)),
+                    _segments_fingerprint(segments), desc or "",
+                    template or ""])
+    return hashlib.sha256(raw.encode()).hexdigest()
+
+
+def _b1_baseline(duration_s, segments, signals):
+    """B1 五信号基线（回退定秒）：top1 + top3。无候选 at_s=None。"""
+    from editing.highlight import score_highlights
+    result = score_highlights(
+        duration_s, segments=segments,
+        audio_rms=(signals or {}).get("rms"),
+        frame_diff=(signals or {}).get("frame_diff"))
+    cands = result.get("candidates") or []
+    return {"at_s": cands[0]["at_s"] if cands else None,
+            "candidates_top3": cands[:3],
+            "signals_present": result.get("signals_present"),
+            "confidence": result.get("confidence")}
+
+
+def build_highlight_context(source, start_s=0.0, duration_s=20.0,
+                            template="humor", segments=None, desc=None,
+                            title="", category="", clip_id=""):
+    """highlight-prepare 核心：抽信号 + B1 基线 + v4 候选池 +
+    双判 prompt/packet + 指纹，组装 ctx dict（agent 判读输入）。
+
+    segments 为成片相对秒分句；desc 空时用 title。信号带磁盘缓存，
+    edit 段同区间命中不重抽。"""
+    from editing import highlight_v4 as _v4
+    from editing.highlight_production import (
+        sentence_boundaries_from_segments)
+    from editing.highlight_shadow import (
+        _clean_segments, _seed_for, extract_signals)
+    from editing.highlight_signals import assemble_peak_times
+    src = str(Path(source).expanduser())
+    segments = list(segments or [])
+    desc = desc if desc is not None else (title or None)
+    category = _highlight_category(template, category)
+    clip_id = clip_id or Path(src).stem
+    signals = extract_signals(src, start_s, duration_s)
+    b1 = _b1_baseline(duration_s, segments, signals)
+    result = _v4.score_candidates_v4(
+        duration_s, segments=_clean_segments(segments),
+        rms=signals.get("rms"), frame_diff=signals.get("frame_diff"),
+        laugh_feat=signals.get("laugh_feat"), category=category,
+        desc=desc, extra_laugh_onsets=signals.get("extra_laugh_onsets"))
+    pool = result.get("rerank_pool") or []
+    seed = _seed_for(clip_id, src)
+    packet_a = packet_b = None
+    prompt_a = prompt_b = ""
+    if pool:
+        packet_a, _ = _v4.build_packet_v4(
+            result, duration_s=duration_s, desc=desc, seed=seed)
+        packet_b, _ = _v4.build_packet_v4(
+            result, duration_s=duration_s, desc=desc, seed=seed + 7919)
+        prompt_a = _v4.render_prompt_v4(packet_a)
+        prompt_b = _v4.render_prompt_v4(packet_b)
+    return {
+        "version": 1, "clip_id": clip_id, "source": src,
+        "start_s": float(start_s), "duration_s": float(duration_s),
+        "template": template, "category": category, "desc": desc,
+        "fingerprint": highlight_context_fingerprint(
+            src, start_s, duration_s, segments, desc, template),
+        "b1": b1,
+        "v4": {"subtype": result.get("subtype"),
+               "pool_size": len(pool), "result_pool": pool,
+               "seed": seed,
+               "abstain_reasons": result.get("abstain_reasons") or []},
+        "signals": signals,
+        "peak_times_s": assemble_peak_times(signals),
+        "sentence_boundaries": sentence_boundaries_from_segments(segments),
+        "prompt_a": prompt_a, "prompt_b": prompt_b,
+        "packet_a": packet_a, "packet_b": packet_b,
+    }
+
+
+def _highlight_v4_on(spec):
+    if spec.highlight_v4_enabled is not None:
+        return bool(spec.highlight_v4_enabled)
+    return bool(spec.highlight_shadow_enabled)
+
+
+def resolve_highlight_decision(spec, clip_id=""):
+    """渲染前定秒决策（judge-sync-design §2）：改 spec.highlight_at_s
+    / bgm_beat_s / highlight_text，返回 (decision, shadow_record,
+    should_log)。全部回退路径不抛、不阻断渲染、留痕 meta。
+
+    优先级：manual > v4 判读 > B1 回退。开关关闭 = 纯 B1 旧行为
+    （manual/B1 基线，不判读不落日志）。"""
+    from editing.highlight_production import (
+        decide_from_shadow_record, sentence_boundaries_from_segments)
+    from editing.highlight_shadow import (
+        _clean_segments, _seed_for, build_judged_record, extract_signals,
+        judge_from_ranking_file)
+    from editing.highlight_signals import assemble_peak_times
+
+    src = str(Path(spec.source).expanduser())
+    segments = spec.shadow_segments or spec.subtitles
+    desc = spec.shadow_desc or spec.title or None
+    category = _highlight_category(spec.template, spec.shadow_category)
+    clip_id = clip_id or Path(spec.output or src).stem
+    ctx = spec.highlight_context or {}
+    has_judge_inject = bool(
+        spec.shadow_judge_a or spec.shadow_judge_b
+        or spec.highlight_ranking_a or spec.highlight_ranking_b)
+    manual = bool(spec.highlight_manual) or (
+        spec.highlight_at_s >= 0 and not ctx and not has_judge_inject)
+    v4_on = _highlight_v4_on(spec)
+
+    # 指纹校验（ctx 存在时）：对不上则 ctx 整体作废走回退
+    ctx_ok = False
+    ctx_error = None
+    if ctx:
+        if ctx.get("_load_error"):
+            ctx_error = str(ctx["_load_error"])
+        else:
+            expect = highlight_context_fingerprint(
+                src, spec.start_s, spec.duration_s, segments, desc,
+                spec.template)
+            ctx_ok = bool(ctx.get("fingerprint")) and \
+                ctx["fingerprint"] == expect
+            if not ctx_ok:
+                ctx_error = "fingerprint_mismatch"
+
+    # 信号与 B1 基线：ctx 有效时用 ctx 的（prepare 已算），否则现算
+    signals = ctx.get("signals") if ctx_ok else None
+    b1_at = None
+    if ctx_ok:
+        b1_at = (ctx.get("b1") or {}).get("at_s")
+    if b1_at is None and spec.highlight_at_s >= 0 and not manual:
+        b1_at = float(spec.highlight_at_s)  # 外部传入的 B1 基线
+    need_baseline = not manual and b1_at is None
+    if signals is None and (need_baseline or (v4_on and not manual)):
+        try:
+            signals = extract_signals(src, spec.start_s, spec.duration_s)
+        except Exception:
+            signals = {"rms": None, "frame_diff": None,
+                       "laugh_feat": None, "extra_laugh_onsets": None,
+                       "errors": {}}
+    if need_baseline:
+        b1_at = _b1_baseline(spec.duration_s, segments, signals)["at_s"]
+    boundaries = (ctx.get("sentence_boundaries") if ctx_ok else None) \
+        or sentence_boundaries_from_segments(segments)
+    peak_times = assemble_peak_times(signals) if signals else \
+        list(ctx.get("peak_times_s") or []) if ctx_ok else []
+
+    def finish(decision, record, should_log):
+        at = decision.get("at_s")
+        spec.highlight_at_s = float(at) if at is not None else -1.0
+        # BGM 卡点对齐：未显式给 beat 且有 BGM 时对齐定秒（容差门 ±0.3s）
+        if spec.bgm_path and spec.bgm_beat_s < 0 and at is not None:
+            spec.bgm_beat_s = float(at)
+        decision.setdefault("b1_at_s", b1_at)
+        decision.setdefault("context_fingerprint",
+                            ctx.get("fingerprint") if ctx else None)
+        if record is not None:
+            record["production"] = {
+                "method": decision["method"], "at_s": at,
+                "text": spec.highlight_text or "",
+                "fallback_reason": decision.get("reason")
+                if decision["method"] == "b1_fallback" else None}
+            record["enabled"] = v4_on
+        return decision, record, should_log
+
+    def base_decision(method, at, reason, low=False, confidence=None):
+        return {"method": method, "at_s": at, "onset_s": None,
+                "peak_snapped": False, "confidence": confidence,
+                "reason": reason, "low_confidence": low,
+                "v4_at_s": None, "dual_agreement": "unknown",
+                "judges_called": 0, "judge_errors": {}}
+
+    if manual:
+        at = float(spec.highlight_at_s) if spec.highlight_at_s >= 0 else None
+        decision = base_decision("manual", at, "manual_override")
+        record = None
+        if not v4_on:
+            record = {"enabled": False, "clip_id": clip_id,
+                      "shadow": {"status": "disabled"},
+                      "production": {"method": "manual", "at_s": at},
+                      "dual": {"agreement": "unknown",
+                               "abstain_signal": None},
+                      "diff": {"delta_s": None, "same_peak": None}}
+        elif v4_on:
+            record = build_judged_record(
+                result={"rerank_pool": [], "subtype": None},
+                duration_s=spec.duration_s, clip_id=clip_id, source=src,
+                template=spec.template, category=category,
+                production_at_s=at, production_text=spec.highlight_text,
+                production_method="manual")
+            record["shadow"]["status"] = "manual_override"
+            record["dual"]["decision"] = "manual_override"
+        return finish(decision, record, v4_on)
+
+    if not v4_on:
+        # 纯 B1 旧行为：不判读、不落日志；无基线则无高光贴纸
+        at = float(b1_at) if b1_at is not None else None
+        decision = base_decision(
+            "b1_fallback", at,
+            "v4_disabled" if at is not None else "b1_missing",
+            low=at is None)
+        record = {"enabled": False, "clip_id": clip_id,
+                  "shadow": {"status": "disabled"},
+                  "production": {"method": "b1_fallback", "at_s": at},
+                  "dual": {"agreement": "unknown", "abstain_signal": None},
+                  "diff": {"delta_s": None, "same_peak": None}}
+        return finish(decision, record, False)
+
+    # v4 生产路径：组 result（ctx 池优先，保证 ranking 字母对齐）
+    pre_reason = None
+    if ctx and not ctx_ok:
+        pre_reason = "context_mismatch"
+        result = {"rerank_pool": [], "subtype": None}
+        seed = _seed_for(clip_id, src)
+    elif ctx_ok:
+        v4ctx = ctx.get("v4") or {}
+        result = {"rerank_pool": v4ctx.get("result_pool") or [],
+                  "subtype": v4ctx.get("subtype"),
+                  "pool_size": v4ctx.get("pool_size"),
+                  "abstain_reasons": v4ctx.get("abstain_reasons") or []}
+        seed = v4ctx.get("seed") or _seed_for(clip_id, src)
+    else:
+        from editing import highlight_v4 as _v4
+        try:
+            result = _v4.score_candidates_v4(
+                spec.duration_s, segments=_clean_segments(segments),
+                rms=(signals or {}).get("rms"),
+                frame_diff=(signals or {}).get("frame_diff"),
+                laugh_feat=(signals or {}).get("laugh_feat"),
+                category=category, desc=desc,
+                extra_laugh_onsets=(signals or {}).get(
+                    "extra_laugh_onsets"))
+        except Exception as exc:
+            result = {"rerank_pool": [], "subtype": None,
+                      "abstain_reasons": []}
+            pre_reason = "judge_parse_error"
+            ctx_error = f"{type(exc).__name__}: {exc}"
+        seed = _seed_for(clip_id, src)
+
+    judge_a, judge_b = spec.shadow_judge_a, spec.shadow_judge_b
+    ranking_error = None
+    if judge_a is None and spec.highlight_ranking_a:
+        try:
+            judge_a = judge_from_ranking_file(spec.highlight_ranking_a)
+        except Exception as exc:
+            ranking_error = f"{type(exc).__name__}: {exc}"
+    if judge_b is None and spec.highlight_ranking_b:
+        try:
+            judge_b = judge_from_ranking_file(spec.highlight_ranking_b)
+        except Exception as exc:
+            ranking_error = ranking_error or f"{type(exc).__name__}: {exc}"
+
+    signals_meta = {
+        "source": "prepare_context" if ctx_ok else "extracted_from_media",
+        "n_rms": len((signals or {}).get("rms") or []),
+        "n_frame_diff": len((signals or {}).get("frame_diff") or []),
+        "n_laugh_feat": len((signals or {}).get("laugh_feat") or []),
+        "n_laugh_onsets": len(
+            (signals or {}).get("extra_laugh_onsets") or []),
+        "errors": (signals or {}).get("errors") or {}}
+    record = build_judged_record(
+        result=result, judge_a=judge_a, judge_b=judge_b,
+        duration_s=spec.duration_s, desc=desc, seed=seed,
+        clip_id=clip_id, source=src, template=spec.template,
+        category=category, production_at_s=b1_at,
+        production_text=spec.highlight_text,
+        signals_meta=signals_meta)
+    if pre_reason == "context_mismatch":
+        record["shadow"]["status"] = "context_mismatch"
+        record["dual"]["decision"] = "context_mismatch"
+        if ctx_error:
+            record["context_error"] = ctx_error
+    if ranking_error:
+        record["dual"].setdefault("judge_errors", {})["ranking_file"] = \
+            ranking_error
+
+    decision = decide_from_shadow_record(
+        record, sentence_boundaries=boundaries, peak_times_s=peak_times,
+        min_confidence=spec.highlight_min_confidence)
+    # 决策函数之外的回退原因由集成层补枚举（design §2.3）
+    if decision["method"] == "b1_fallback":
+        status = (record.get("shadow") or {}).get("status")
+        judge_errors = (record.get("dual") or {}).get("judge_errors") or {}
+        if pre_reason:
+            decision["reason"] = pre_reason
+        elif status == "no_candidates":
+            decision["reason"] = "no_candidates"
+        elif status == "no_judge":
+            decision["reason"] = "judge_parse_error" if ranking_error \
+                else "no_judge"
+        elif status == "error" or judge_errors:
+            decision["reason"] = "judge_parse_error"
+        elif (record.get("dual") or {}).get("decision") == \
+                "structural_abstain":
+            decision["reason"] = "structural_abstain"
+        elif decision["reason"] == "v4_abstain" and \
+                decision.get("confidence") is not None and \
+                float(decision["confidence"]) < \
+                spec.highlight_min_confidence:
+            # _judge_and_fill 把低置信也标 abstain；回退原因须区分
+            decision["reason"] = "v4_low_confidence"
+        if decision.get("at_s") is None:
+            decision["reason"] = "b1_missing"
+            decision["low_confidence"] = True
+    decision["v4_at_s"] = (record.get("shadow") or {}).get("at_s")
+    decision["dual_agreement"] = (record.get("dual") or {}).get(
+        "agreement", "unknown")
+    decision["judges_called"] = (record.get("dual") or {}).get(
+        "judges_called", 0)
+    decision["judge_errors"] = (record.get("dual") or {}).get(
+        "judge_errors") or {}
+    # 高光强调字：v4 采用且未给 text 时用 proposition（合规+长度门）
+    if decision["method"] == "v4" and not spec.highlight_text:
+        prop = str((record.get("shadow") or {}).get("proposition")
+                   or "").strip()
+        if prop and len(prop) <= 20:
+            try:
+                from quality.compliance import check_text
+                blocking = [h for h in check_text(prop, "highlight_text")
+                            if h["level"] in ("fail", "replace")]
+            except Exception:
+                blocking = [True]
+            if not blocking:
+                spec.highlight_text = prop
+                decision["highlight_text_source"] = "v4_proposition"
+    return finish(decision, record, True)
+
+
+
+def _subtitle_alignment_meta(spec):
+    """字幕起音对齐证据（meta.subtitle_alignment）：字幕起始 vs
+    转写分句起音。无 voice_onsets 标 unmeasured，不冒充对齐。"""
+    from quality.golden_check import check_subtitle_onset
+    subs = [float(s["start"]) for s in (spec.subtitles or [])
+            if s.get("start") is not None]
+    onsets = [float(t) for t in (spec.voice_onsets or [])]
+    if not subs:
+        return {"source": "unmeasured", "reason": "no_subtitles"}
+    if not onsets:
+        return {"source": "unmeasured", "reason": "no_voice_onsets",
+                "n_subtitles": len(subs)}
+    r = check_subtitle_onset(subs, onsets)
+    return {"source": "transcript_segments", "ok": r["pass"],
+            "detail": r["detail"], **r["stats"]}
 
 
 def render_clip(spec):
@@ -333,6 +1037,15 @@ def render_clip(spec):
     # HyperFrames 默认启用：ffmpeg 只出干净底片，包装后写最终成片；
     # 关闭时旧路径直接烧录到最终成片。
     base_out = out.with_name(out.stem + ".base.mp4") if spec.use_hyperframes else out
+    # 高光定秒决策前移到渲染之前（转生产）：定秒驱动贴纸/包装/BGM卡点，
+    # 回退矩阵见 resolve_highlight_decision，失败不阻断渲染。
+    highlight_decision, shadow_meta, _shadow_should_log = \
+        resolve_highlight_decision(spec, clip_id=out.stem)
+    # 人脸跟踪构图解析（渲染前）：横屏默认跟随/分屏，失败回退静态
+    # focus_x 并在 meta.face_track 留痕；底片与成片共用同一裁切。
+    face_track_meta = resolve_face_track(spec, src, src_w, src_h)
+    # 逐片调色解析（渲染前，顺序依赖 face_track 轨迹定测量窗）
+    color_grade_meta = resolve_color_grade(spec, src, src_w, src_h)
     ass_path = ""
     if spec.subtitles and not spec.use_hyperframes:
         ass_file = out.with_suffix(".ass")
@@ -348,6 +1061,8 @@ def render_clip(spec):
     # 多声道下混到 stereo，aresample 锁定 48000。
     stereo48 = "aresample=48000,aformat=channel_layouts=stereo"
     audio_clean_meta = {"enabled": False, "method": None,
+                        "mix_clean_ratio": spec.audio_mix_ratio,
+                        "laugh_protect": bool(spec.audio_laugh_protect),
                         "output_sample_rate": 48000, "output_channels": 2}
     if spec.bgm_path:
         voice_idx, bgm_idx = 0, 1
@@ -358,13 +1073,19 @@ def render_clip(spec):
             cache_dir = spec.audio_clean_cache_dir or str(
                 Path(__file__).resolve().parent.parent
                 / "data" / "audio_clean_cache")
+            # 笑声 onset 复用 highlight-prepare 已算信号（成片相对秒），
+            # 省 YAMNet 重算；无 ctx 时 clean 内部自动检。
+            _ctx_signals = (spec.highlight_context or {}).get(
+                "signals") or {}
             voice_wav, audio_clean_meta = clean_source_audio(
                 src, spec.start_s, spec.duration_s,
                 speech_segments=spec.subtitles,
                 model_path=spec.audio_clean_model or None,
                 alpha=spec.audio_clean_alpha, floor=spec.audio_clean_floor,
                 gate_floor=spec.audio_clean_gate_floor,
-                cache_dir=cache_dir)
+                cache_dir=cache_dir, mix_ratio=spec.audio_mix_ratio,
+                laugh_protect=spec.audio_laugh_protect,
+                laugh_onsets=_ctx_signals.get("extra_laugh_onsets"))
             inputs += ["-i", voice_wav]
             voice_idx, bgm_idx = 1, 2
         # BGM垫底:循环补足时长、压低音量、尾部淡出;原声响度归一后混音。
@@ -428,39 +1149,37 @@ def render_clip(spec):
                           "packaging_no_black_box": no_black_box,
                           "packaging_style": spec.packaging_style,
                           "title_accent": spec.title_accent}
-    # 高光 v4 影子运行：生产定秒（highlight_at_s）原样不动，影子
-    # 并行记录对照；run_shadow 永不抛，开关关闭只记 disabled。
-    if spec.highlight_shadow_enabled:
-        from editing.highlight_shadow import run_shadow
-        shadow_meta = run_shadow(
-            duration_s=spec.duration_s,
-            segments=spec.shadow_segments or spec.subtitles,
-            category=spec.shadow_category or (
-                "romantic" if spec.template == "romantic" else "humor"),
-            desc=spec.shadow_desc or spec.title or None,
-            production_at_s=(spec.highlight_at_s
-                             if spec.highlight_at_s >= 0 else None),
-            production_text=spec.highlight_text,
-            clip_id=out.stem, source=src, template=spec.template,
-            judge_a=spec.shadow_judge_a, judge_b=spec.shadow_judge_b,
-            media_path=src, media_start_s=spec.start_s,
-            log_path=spec.highlight_shadow_log or None)
-        shadow_meta["enabled"] = True
-    else:
-        shadow_meta = {"enabled": False,
-                       "shadow": {"status": "disabled"},
-                       "production": {"method": "B1",
+    # 高光决策记录落盘（production.method 为实际定秒方法）；开关
+    # 关闭不落日志。落盘失败只记 log_error，不阻断成片交付。
+    if _shadow_should_log and shadow_meta is not None:
+        from editing.highlight_shadow import append_shadow_log
+        try:
+            shadow_meta["log_path"] = append_shadow_log(
+                shadow_meta, spec.highlight_shadow_log or None)
+        except Exception as exc:
+            shadow_meta["log_error"] = f"{type(exc).__name__}: {exc}"
+    if shadow_meta is None:
+        shadow_meta = {"enabled": _highlight_v4_on(spec),
+                       "shadow": {"status": "manual_override"},
+                       "production": {"method": "manual",
                                       "at_s": spec.highlight_at_s},
                        "dual": {"agreement": "unknown",
                                 "abstain_signal": None},
                        "diff": {"delta_s": None, "same_peak": None}}
     return {"clip": str(out), "template": spec.template, "reframe": mode,
+            "face_track": face_track_meta, "focus_x": spec.focus_x,
             **packaging_meta, "highlight_shadow": shadow_meta,
+            "highlight_decision": highlight_decision,
             "duration_s": spec.duration_s, "source": src,
             "start_s": spec.start_s, "title": spec.title,
             "kicker": spec.kicker, "caption": spec.caption, "bgm_path": spec.bgm_path,
             "bgm_title": spec.bgm_title, "bgm_beat_s": spec.bgm_beat_s,
             "audio_clean": audio_clean_meta,
+            "color_grade": color_grade_meta,
+            "quality_golden": {"enabled": bool(
+                spec.quality_golden_enabled)},
+            "voice_onsets": list(spec.voice_onsets or []),
+            "subtitle_alignment": _subtitle_alignment_meta(spec),
             "audio_clean_enabled": spec.audio_clean_enabled,
             "audio_sample_rate": 48000, "audio_channels": 2,
             "highlight_at_s": spec.highlight_at_s,

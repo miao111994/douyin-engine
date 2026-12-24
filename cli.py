@@ -17,9 +17,15 @@
                                           前置三门串联(源门+烧录预筛+BGM门)出verdict JSON
   python3 cli.py edit ... --preflight --bgm-profile p.json --bgm-candidate 曲名=路径
                                           渲染前必跑前置三门,reject直接停;证据字段见--help
-  python3 cli.py shadow-pending [--clip-id ID]   取影子pending判读prompt(agent判读)
+  python3 cli.py highlight-prepare <source> --start S --duration D --template humor
+                                          --subtitles-json subs.json --out ctx.json
+                                          高光判读包:信号+B1基线+v4候选池+双判prompt+指纹
+  python3 cli.py edit ... --highlight-context ctx.json --highlight-ranking-a r.json
+                                          [--highlight-ranking-b r2.json]
+                                          渲染前v4判读定秒(分歧/低置信/无判读回退B1留痕)
+  python3 cli.py shadow-pending [--clip-id ID]   取旧pending判读prompt(转生产后仅历史记录)
   python3 cli.py shadow-complete --ranking-a r.json [--ranking-b r2.json]
-                                          用ranking文件补判影子(双判只出分歧信号)
+                                          用ranking文件补判旧pending(历史审计)
   python3 cli.py package ... --look-checked --look-detail "..." --warning-disposition 名=处置
                                           观感门证据+warnings处置齐才打包(P0拦截)
   增量路径(效率修复A,2026-12-23):只补checked/look/hook证据走
@@ -188,7 +194,12 @@ def build_parser():
     e.add_argument("--title", default=""); e.add_argument("--caption", default="")
     e.add_argument("--output", default="")
     e.add_argument("--crf", type=int, default=19)
-    e.add_argument("--focus-x", type=float, default=0.5)
+    e.add_argument("--focus-x", type=float, default=None,
+                   help="人工静态裁切焦点(源宽比例)；显式给出时优先于"
+                        "人脸跟踪，不给则横屏默认跟踪、回退焦点0.5")
+    e.add_argument("--no-face-track", action="store_true",
+                   help="关闭人脸跟踪构图（默认开：横屏跟随主主体/"
+                        "双人分屏，失败回退静态focus_x并在meta留痕）")
     e.add_argument("--kicker", default="")
     e.add_argument("--bgm", default="", help="背景音乐文件路径")
     e.add_argument("--bgm-title", default="")
@@ -200,6 +211,19 @@ def build_parser():
                         "只留人声；输出恒立体声48kHz）")
     e.add_argument("--audio-clean-model", default="",
                    help="GTCRN模型路径（空=editing/models/gtcrn_simple.onnx）")
+    e.add_argument("--audio-mix-ratio", type=float, default=None,
+                   help="源音干湿混合清理占比0-1（默认纯清理1.0，硬规矩"
+                        "清干净只留人声；显式<1才开全程混合，meta留痕）")
+    e.add_argument("--no-laugh-protect", action="store_true",
+                   help="关闭笑声保护（默认开：笑声段局部保能量）")
+    e.add_argument("--no-color-grade", action="store_true",
+                   help="关闭逐片自适应调色（默认开：测实际裁切窗→"
+                        "专属参数→复测；关后旧固定配方）")
+    e.add_argument("--grade", default="",
+                   help="人工调色滤镜串（优先于自适应调色）")
+    e.add_argument("--no-golden-check", action="store_true",
+                   help="关闭金标质检（默认开：标题撕裂/色块像素检查"
+                        "+字幕起音对齐，gate分级判定）")
     e.add_argument("--highlight-at", type=float, default=-1.0)
     e.add_argument("--highlight-text", default="")
     e.add_argument("--hook-type", default="")
@@ -215,12 +239,21 @@ def build_parser():
     e.add_argument("--packaging-style", default="highlight",
                    choices=["highlight", "editorial", "kinetic"])
     e.add_argument("--title-accent", default="", help="标题强调词")
-    e.add_argument("--no-highlight-shadow", action="store_true",
-                   help="关闭高光v4影子运行（默认开；生产定秒仍B1，影子只记录对照）")
+    e.add_argument("--no-highlight-v4", "--no-highlight-shadow",
+                   dest="no_highlight_v4", action="store_true",
+                   help="关闭高光v4生产定秒（默认开；关后纯B1/manual旧行为，"
+                        "不判读不落日志）")
+    e.add_argument("--highlight-context", default="",
+                   help="highlight-prepare 产物 ctx.json（指纹校验后用其"
+                        "候选池/B1基线定秒）")
+    e.add_argument("--highlight-ranking-a", default="",
+                   help="agent A 判读 ranking JSON（单判定秒）")
+    e.add_argument("--highlight-ranking-b", default="",
+                   help="agent B 判读 ranking JSON（双判分歧回退B1）")
     e.add_argument("--shadow-log", default="",
-                   help="影子日志JSONL路径（空=data/highlight_shadow.jsonl）")
+                   help="高光决策日志JSONL路径（空=data/highlight_shadow.jsonl）")
     e.add_argument("--shadow-desc", default="",
-                   help="影子判读desc证据（空=用标题）")
+                   help="高光判读desc证据（空=用标题）")
     e.add_argument("--tags", default="", help="发布标签，逗号分隔（合规审查）")
     _add_evidence_args(
         e, checked_help="观感门抽帧/试听证据（渲染后判定，勿预填冒充）")
@@ -345,12 +378,29 @@ def build_parser():
     pf.add_argument("--no-bgm", action="store_true",
                     help="人声密集无BGM纯人声：跳过BGM语义门")
     pf.add_argument("--out", default="", help="结果JSON落盘路径")
+    hp = sub.add_parser(
+        "highlight-prepare",
+        help="高光判读包：信号+B1基线+v4候选池+双判prompt+指纹 -> ctx.json")
+    hp.add_argument("source")
+    hp.add_argument("--start", type=float, default=0.0)
+    hp.add_argument("--duration", type=float, default=20.0)
+    hp.add_argument("--template", default="humor")
+    hp.add_argument("--title", default="")
+    hp.add_argument("--shadow-desc", default="",
+                    help="判读desc证据（空=用标题）")
+    hp.add_argument("--transcript", default="",
+                    help="转写 JSON（源时间轴 segments），自动裁成逐句字幕")
+    hp.add_argument("--subtitles-json", default="",
+                    help="校对后字幕 JSON 列表（成片相对秒），优先于 --transcript")
+    hp.add_argument("--clip-id", default="")
+    hp.add_argument("--out", default="",
+                    help="ctx.json 落盘路径（空=stdout 打印完整 ctx）")
     sp = sub.add_parser("shadow-pending",
-                        help="取影子pending判读prompt（agent判读后shadow-complete补判）")
+                        help="取旧pending判读prompt（转生产后正常流程不再产生，仅历史记录）")
     sp.add_argument("--clip-id", default="")
     sp.add_argument("--shadow-log", default="")
     sc = sub.add_parser("shadow-complete",
-                        help="用ranking JSON文件补判影子（judge CLI注入路径）")
+                        help="用ranking JSON文件补判旧pending（历史审计）")
     sc.add_argument("--ranking-a", required=True,
                     help="A判读ranking JSON文件（单判定影子秒）")
     sc.add_argument("--ranking-b", default="",
@@ -377,6 +427,10 @@ def build_parser():
                          "只留人声再叠BGM，输出立体声48kHz）")
     ra.add_argument("--audio-clean-model", default="",
                     help="GTCRN模型路径（空=默认模型）")
+    ra.add_argument("--audio-mix-ratio", type=float, default=None,
+                    help="源音干湿混合清理占比0-1（默认纯清理1.0）")
+    ra.add_argument("--no-laugh-protect", action="store_true",
+                    help="关闭笑声保护（默认开）")
     ra.add_argument("--output", default="",
                     help="输出成片（空=原地替换clip，视频流copy）")
     ra.add_argument("--meta-out", default="",
@@ -416,15 +470,37 @@ def _run_preflight_cli(source, start, duration, focus_x, crop_bottom_ratio,
         no_bgm=no_bgm)
 
 
-def edit_spec_from_args(args, cfg, subtitles, preflight=None):
+def edit_spec_from_args(args, cfg, subtitles, preflight=None,
+                        voice_onsets=None):
     """CLI edit 参数 -> EditSpec（纯组装可测，证据字段全注入）。"""
     from editing.pipeline import EditSpec
     ev = evidence_from_args(args)
+    highlight_context = {}
+    if getattr(args, "highlight_context", ""):
+        try:
+            highlight_context = json.loads(
+                Path(args.highlight_context).read_text(encoding="utf-8"))
+            if not isinstance(highlight_context, dict):
+                raise ValueError("ctx 不是 JSON 对象")
+        except Exception as exc:
+            # ctx 读不了不阻断渲染：决策层按 context_mismatch 回退 B1 留痕
+            highlight_context = {"_load_error":
+                                 f"{type(exc).__name__}: {exc}"}
+    prod_cfg = cfg.get("highlight_production") or {}
+    legacy_cfg = cfg.get("highlight_shadow") or {}
     return EditSpec(
         source=args.source, template=args.template, start_s=args.start,
         duration_s=args.duration, title=args.title, caption=args.caption,
         output=args.output, subtitles=subtitles, crf=args.crf,
-        focus_x=args.focus_x, kicker=args.kicker, bgm_path=args.bgm,
+        focus_x=(args.focus_x if getattr(args, "focus_x", None)
+                 is not None else 0.5),
+        face_track_enabled=(
+            not getattr(args, "no_face_track", False)
+            and cfg.get("face_track", {}).get("enabled", True)),
+        face_track_manual=getattr(args, "focus_x", None) is not None,
+        face_track_min_detect_rate=float(
+            cfg.get("face_track", {}).get("min_detect_rate", 0.5)),
+        kicker=args.kicker, bgm_path=args.bgm,
         bgm_title=args.bgm_title, bgm_volume=args.bgm_volume,
         bgm_start_s=args.bgm_start, bgm_beat_s=args.bgm_beat,
         audio_clean_enabled=(
@@ -435,6 +511,18 @@ def edit_spec_from_args(args, cfg, subtitles, preflight=None):
         audio_clean_floor=cfg.get("audio_clean", {}).get("floor", 0.05),
         audio_clean_gate_floor=cfg.get("audio_clean", {}).get(
             "gate_floor", 0.22),
+        audio_mix_ratio=getattr(args, "audio_mix_ratio", None),
+        audio_laugh_protect=(
+            not getattr(args, "no_laugh_protect", False)
+            and cfg.get("audio_clean", {}).get("laugh_protect", True)),
+        color_grade_enabled=(
+            not getattr(args, "no_color_grade", False)
+            and cfg.get("color_grade", {}).get("enabled", True)),
+        color_grade_manual=getattr(args, "grade", "") or "",
+        quality_golden_enabled=(
+            not getattr(args, "no_golden_check", False)
+            and cfg.get("quality_golden", {}).get("enabled", True)),
+        voice_onsets=list(voice_onsets or []),
         highlight_at_s=args.highlight_at,
         highlight_text=args.highlight_text, hook_type=args.hook_type,
         crop_bottom_ratio=args.crop_bottom_ratio,
@@ -445,9 +533,21 @@ def edit_spec_from_args(args, cfg, subtitles, preflight=None):
         packaging_style=args.packaging_style,
         title_accent=args.title_accent,
         highlight_shadow_enabled=(
-            not args.no_highlight_shadow
-            and cfg.get("highlight_shadow", {}).get("enabled", True)),
-        highlight_shadow_log=args.shadow_log,
+            not args.no_highlight_v4
+            and prod_cfg.get("enabled",
+                             legacy_cfg.get("enabled", True))),
+        highlight_v4_enabled=(
+            not args.no_highlight_v4
+            and prod_cfg.get("enabled",
+                             legacy_cfg.get("enabled", True))),
+        highlight_shadow_log=args.shadow_log or prod_cfg.get("log", "")
+        or legacy_cfg.get("log", ""),
+        highlight_context=highlight_context,
+        highlight_ranking_a=getattr(args, "highlight_ranking_a", ""),
+        highlight_ranking_b=getattr(args, "highlight_ranking_b", ""),
+        highlight_manual=args.highlight_at >= 0,
+        highlight_min_confidence=float(
+            prod_cfg.get("min_confidence", 0.45)),
         shadow_desc=args.shadow_desc,
         shadow_segments=subtitles,
         tags=[t for t in args.tags.split(",") if t],
@@ -516,7 +616,9 @@ def enrich_edit_meta(result, args):
     result = dict(result)
     result.setdefault("bgm_start_s", args.bgm_start)
     result.setdefault("bgm_volume", args.bgm_volume)
-    result.setdefault("focus_x", args.focus_x)
+    result.setdefault("focus_x", args.focus_x
+                      if getattr(args, "focus_x", None) is not None
+                      else 0.5)
     return result
 
 
@@ -549,7 +651,8 @@ def remix_audio(clip, meta, out, bgm_path, bgm_start_s, bgm_volume,
                 audio_clean_enabled=True, audio_clean_model="",
                 audio_clean_alpha=2.0, audio_clean_floor=0.05,
                 audio_clean_gate_floor=0.22, audio_clean_num_threads=None,
-                cpu_lock_path=None, evidence_out=None):
+                cpu_lock_path=None, evidence_out=None,
+                audio_mix_ratio=None, audio_laugh_protect=True):
     """只重混音轨：视频流 copy（零重编码）。叠 BGM 前默认清除源
     背景音（GTCRN+谱门控只留人声，2026-12-23 硬规矩），人声居中
     升混立体声、BGM 保持立体声，最终统一 48kHz 立体声输出。
@@ -566,7 +669,9 @@ def remix_audio(clip, meta, out, bgm_path, bgm_start_s, bgm_volume,
             audio_clean_floor=audio_clean_floor,
             audio_clean_gate_floor=audio_clean_gate_floor,
             audio_clean_num_threads=audio_clean_num_threads,
-            cpu_lock_path=cpu_lock_path, evidence_out=evidence_out)
+            cpu_lock_path=cpu_lock_path, evidence_out=evidence_out,
+            audio_mix_ratio=audio_mix_ratio,
+            audio_laugh_protect=audio_laugh_protect)
 
 
 def _remix_audio_locked(clip, meta, out, bgm_path, bgm_start_s, bgm_volume,
@@ -574,7 +679,8 @@ def _remix_audio_locked(clip, meta, out, bgm_path, bgm_start_s, bgm_volume,
                         audio_clean_alpha=2.0, audio_clean_floor=0.05,
                         audio_clean_gate_floor=0.22,
                         audio_clean_num_threads=None, cpu_lock_path=None,
-                        evidence_out=None):
+                        evidence_out=None, audio_mix_ratio=None,
+                        audio_laugh_protect=True):
     import subprocess
     duration = float(meta["duration_s"])
     fade_out_start = max(duration - 0.5, 0)
@@ -593,7 +699,8 @@ def _remix_audio_locked(clip, meta, out, bgm_path, bgm_start_s, bgm_volume,
             alpha=audio_clean_alpha, floor=audio_clean_floor,
             gate_floor=audio_clean_gate_floor,
             num_threads=audio_clean_num_threads,
-            cpu_lock_path=cpu_lock_path,
+            cpu_lock_path=cpu_lock_path, mix_ratio=audio_mix_ratio,
+            laugh_protect=audio_laugh_protect,
             cache_dir=str(ENGINE_DIR / "data" / "audio_clean_cache"))
         inputs += ["-i", voice_wav]
         voice_idx = 2
@@ -667,13 +774,19 @@ def _dispatch(args, cfg, parser):
         from editing.pipeline import clip_subtitles, render_clip
         from quality.gate import check_clip
         subtitles = []
+        voice_onsets = []
+        if args.transcript:
+            # 转写分句起音作字幕对齐真值（字幕可被校对版覆盖，
+            # 起音仍以转写为准，不只喂笑声 onset）
+            segs = json.loads(Path(args.transcript)
+                              .read_text(encoding="utf-8"))["segments"]
+            voice_onsets = [s["start"] for s in clip_subtitles(
+                segs, args.start, args.duration)]
+            if not args.subtitles_json:
+                subtitles = clip_subtitles(segs, args.start, args.duration)
         if args.subtitles_json:
             subtitles = json.loads(Path(args.subtitles_json)
                                    .read_text(encoding="utf-8"))
-        elif args.transcript:
-            segs = json.loads(Path(args.transcript)
-                              .read_text(encoding="utf-8"))["segments"]
-            subtitles = clip_subtitles(segs, args.start, args.duration)
         # 前置三门串联（P0-2）：--preflight 现跑或 --preflight-json
         # 引用已有结果；reject/incomplete 直接停，不渲染不凑数。
         preflight = None
@@ -681,7 +794,8 @@ def _dispatch(args, cfg, parser):
             parser.error("--preflight 与 --preflight-json 二选一")
         if args.preflight:
             preflight = _run_preflight_cli(
-                args.source, args.start, args.duration, args.focus_x,
+                args.source, args.start, args.duration,
+                args.focus_x if args.focus_x is not None else 0.5,
                 args.crop_bottom_ratio, args.bgm_profile,
                 args.bgm_candidate, bgm_template=args.bgm_template,
                 no_bgm=args.no_bgm)
@@ -695,7 +809,8 @@ def _dispatch(args, cfg, parser):
                              ensure_ascii=False, indent=2))
             raise SystemExit(2)
         result = enrich_edit_meta(render_clip(edit_spec_from_args(
-            args, cfg, subtitles, preflight=preflight)), args)
+            args, cfg, subtitles, preflight=preflight,
+            voice_onsets=voice_onsets)), args)
         result["quality"] = check_clip(result["clip"], args.template,
                                        meta=result)
         # meta 自动落盘：后续补证据/改标注走 quality/package 注入，
@@ -926,6 +1041,39 @@ def _dispatch(args, cfg, parser):
         print(json.dumps(result, ensure_ascii=False, indent=2))
         if result.get("verdict") not in ("pass", "conditional"):
             raise SystemExit(2)
+    elif args.cmd == "highlight-prepare":
+        from editing.pipeline import build_highlight_context, clip_subtitles
+        subtitles = []
+        if args.subtitles_json:
+            subtitles = json.loads(Path(args.subtitles_json)
+                                   .read_text(encoding="utf-8"))
+        elif args.transcript:
+            segs = json.loads(Path(args.transcript)
+                              .read_text(encoding="utf-8"))["segments"]
+            subtitles = clip_subtitles(segs, args.start, args.duration)
+        ctx = build_highlight_context(
+            args.source, start_s=args.start, duration_s=args.duration,
+            template=args.template, segments=subtitles,
+            desc=args.shadow_desc or None, title=args.title,
+            clip_id=args.clip_id)
+        if args.out:
+            Path(args.out).write_text(
+                json.dumps(ctx, ensure_ascii=False, indent=2) + "\n",
+                encoding="utf-8")
+            print(json.dumps({
+                "ctx": args.out, "clip_id": ctx["clip_id"],
+                "fingerprint": ctx["fingerprint"],
+                "b1_at_s": ctx["b1"]["at_s"],
+                "pool_size": ctx["v4"]["pool_size"],
+                "subtype": ctx["v4"]["subtype"],
+                "peak_times_s": ctx["peak_times_s"],
+                "next": "agent 读 ctx 的 prompt_a/prompt_b 判读，"
+                        "ranking 写文件后 edit --highlight-context "
+                        f"{args.out} --highlight-ranking-a <file> "
+                        "[--highlight-ranking-b <file>]",
+            }, ensure_ascii=False, indent=2))
+        else:
+            print(json.dumps(ctx, ensure_ascii=False, indent=2))
     elif args.cmd == "shadow-pending":
         from editing.highlight_shadow import pending_shadow_record
         rec = pending_shadow_record(args.shadow_log or None,
@@ -1001,7 +1149,12 @@ def _dispatch(args, cfg, parser):
                 audio_clean_num_threads=cfg.get("audio_clean", {}).get(
                     "num_threads"),
                 cpu_lock_path=_cpu_lock_path(cfg),
-                evidence_out=clean_evidence)
+                evidence_out=clean_evidence,
+                audio_mix_ratio=getattr(args, "audio_mix_ratio", None),
+                audio_laugh_protect=(
+                    not getattr(args, "no_laugh_protect", False)
+                    and cfg.get("audio_clean", {}).get(
+                        "laugh_protect", True)))
             Path(tmp_out).replace(clip_out)
             meta.update({"clip": clip_out, "bgm_path": bgm_path,
                          "bgm_start_s": bgm_start,

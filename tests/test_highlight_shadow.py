@@ -1,5 +1,7 @@
 """高光 v4 影子运行测试：单判定影子秒、双判分歧信号、失败不阻断、
-pending 补判、pipeline 开关、QC/确认包差异展示。生产定秒恒 B1。"""
+pending 补判、pipeline 开关、QC/确认包定秒展示。2026-12-24 转生产：
+判读决策渲染前定秒，分歧/失败回退 B1（集成全链见
+test_highlight_integration）。"""
 import json
 import shutil
 import subprocess
@@ -47,8 +49,9 @@ class TestShadowRun(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             rec = self._run(td, judge_a=judge_by_onset())
             self.assertEqual(rec["shadow"]["status"], "ok")
-            self.assertEqual(rec["production"],
-                             {"method": "B1", "at_s": 17.0, "text": "B1句"})
+            self.assertEqual(rec["production"]["method"], "B1")
+            self.assertEqual(rec["production"]["at_s"], 17.0)
+            self.assertEqual(rec["production"]["text"], "B1句")
             self.assertIsNotNone(rec["shadow"]["at_s"])
             self.assertAlmostEqual(
                 rec["diff"]["delta_s"],
@@ -108,7 +111,7 @@ class TestShadowRun(unittest.TestCase):
                              production_at_s=10.0,
                              log_path=str(Path(td) / "s.jsonl"))
             self.assertEqual(rec["shadow"]["status"], "no_candidates")
-            self.assertIn("不受影响", format_shadow_line(rec))
+            self.assertIn("生产定秒 B1 10.0s", format_shadow_line(rec))
             self.assertIn("未记录", format_shadow_line(None))
             self.assertIn("开关关闭", format_shadow_line(
                 {"enabled": False, "shadow": {"status": "disabled"}}))
@@ -136,14 +139,19 @@ class TestPipelineWiring(unittest.TestCase):
             output=str(out), use_hyperframes=False,
             highlight_shadow_log=str(Path(td) / "shadow.jsonl"), **kw)
 
-    def test_render_shadow_on_production_unchanged(self):
+    def test_render_dual_disagree_falls_back_to_b1(self):
         with tempfile.TemporaryDirectory() as td:
             src, out = self._src(td), Path(td) / "clip.mp4"
             result = render_clip(self._spec(
                 src, out, td, shadow_judge_a=judge_by_onset(),
                 shadow_judge_b=judge_by_onset(reverse=True)))
             self.assertTrue(out.exists())
-            self.assertEqual(result["highlight_at_s"], 11.0)  # B1 不动
+            # 双判分歧回退 B1 基线 11.0，决策留痕（转生产新语义）
+            self.assertEqual(result["highlight_at_s"], 11.0)
+            self.assertEqual(result["highlight_decision"]["method"],
+                             "b1_fallback")
+            self.assertEqual(result["highlight_decision"]["reason"],
+                             "dual_disagreement")
             shadow = result["highlight_shadow"]
             self.assertTrue(shadow["enabled"])
             self.assertEqual(shadow["shadow"]["status"], "ok")
@@ -153,8 +161,9 @@ class TestPipelineWiring(unittest.TestCase):
             quality = check_clip(str(out), "humor", meta=result)
             self.assertIn("highlight_shadow", quality["checks"])
             self.assertTrue(quality["checks"]["highlight_shadow"]["pass"])
-            self.assertIn("影子", quality["checks"]
+            self.assertIn("高光定秒", quality["checks"]
                           ["highlight_shadow"]["detail"])
+            self.assertTrue(quality["checks"]["highlight_shadow"]["warn"])
 
     def test_render_shadow_off_and_failure_not_blocking(self):
         with tempfile.TemporaryDirectory() as td:
@@ -175,6 +184,8 @@ class TestPipelineWiring(unittest.TestCase):
             self.assertEqual(result2["highlight_shadow"]["shadow"]["status"],
                              "error")
             self.assertEqual(result2["highlight_at_s"], 11.0)
+            self.assertEqual(result2["highlight_decision"]["reason"],
+                             "judge_parse_error")
 
     def test_package_shows_shadow_diff(self):
         with tempfile.TemporaryDirectory() as td:
@@ -216,8 +227,7 @@ class TestPipelineWiring(unittest.TestCase):
             self.assertEqual(pkg["highlight_shadow"]["shadow"]["status"],
                              "ok")
             md = Path(pkg["package_md"]).read_text(encoding="utf-8")
-            self.assertIn("高光影子（v4单判）", md)
-            self.assertIn("vs 生产B1 17.0s", md)
+            self.assertIn("高光定秒：生产定秒 B1 17.0s", md)
 
 
 class TestShadowSignals(unittest.TestCase):
